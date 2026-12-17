@@ -54,15 +54,31 @@
     }
 
     // ---------------------------------------------------------------- Screenshots open full size.
+    // The arrow keys move to the previous or next screenshot while one is open.
     const view = document.querySelector('dialog.view');
-    document.querySelectorAll('.shot button').forEach((b) => b.addEventListener('click', () => {
+    const all = [...document.querySelectorAll('.shot button')];
+    let at = 0;
+    const showShot = (i) => {
+      at = (i + all.length) % all.length;
+      const b = all[at];
       const img = b.querySelector('img');
       view.querySelector('img').src = img.src;
       view.querySelector('img').alt = img.alt;
-      view.querySelector('p').textContent = b.parentElement.querySelector('figcaption').textContent;
-      view.showModal();
-    }));
+      view.querySelector('p').innerHTML = '';
+      const count = document.createElement('span');
+      count.className = 'count';
+      count.textContent = `${at + 1} / ${all.length}`;
+      view.querySelector('p').append(count, b.parentElement.querySelector('figcaption').textContent);
+      if (!view.open) view.showModal();
+    };
+    all.forEach((b, i) => b.addEventListener('click', () => showShot(i)));
     view?.addEventListener('click', (e) => { if (e.target === view) view.close(); });
+    view?.querySelector('[data-prev]').addEventListener('click', () => showShot(at - 1));
+    view?.querySelector('[data-next]').addEventListener('click', () => showShot(at + 1));
+    view?.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowRight') { e.preventDefault(); showShot(at + 1); }
+      if (e.key === 'ArrowLeft') { e.preventDefault(); showShot(at - 1); }
+    });
 
     // ---------------------------------------------------------------- Entrances, and where you are in the nav.
     const io = new IntersectionObserver((entries) => entries.forEach((e) => { if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); } }), { rootMargin: '0px 0px -8% 0px' });
