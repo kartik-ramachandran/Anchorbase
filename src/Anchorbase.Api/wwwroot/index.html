@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <script src="/icons.js"></script>
+  <script src="/theme.js"></script>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Anchorbase · The backend your agents can be trusted with</title>
+  <meta name="description" content="Tables, storage, realtime and APIs on PostgreSQL, with approvals, a tamper-evident audit log, MCP and Agent2Agent built in.">
+  <link rel="icon" type="image/svg+xml" href="/anchor.svg">
+  <link rel="preload" href="/fonts/mona-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/design.css">
+  <link rel="stylesheet" href="/site.css">
+  <script src="/silk.js" defer></script>
+  <script src="/mascot.js" defer></script>
+  <script src="/landing.js" defer></script>
+</head>
+<body class="landing">
+  <header class="site-nav">
+    <a class="logo" href="/" aria-label="Anchorbase home">
+      <img src="/anchor.svg" width="28" height="28" alt="" aria-hidden="true">
+      <span>Anchorbase</span>
+    </a>
+    <nav aria-label="Site">
+      <a href="#agents">Agents</a>
+      <a href="#features">Features</a>
+      <a href="#compare">Compare</a>
+    </nav>
+    <div class="nav-actions">
+      <button class="theme-toggle" type="button" data-theme-toggle aria-label="Switch light or dark"></button>
+      <a class="button ghost" href="/login">Sign in</a>
+      <a class="button primary" href="/signup">Start your project</a>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="silk" aria-hidden="true"><canvas data-silk></canvas></div>
+      <div class="hero-inner">
+        <h1>Let agents build.<br>Stay in control.</h1>
+        <div class="hero-copy">
+          <p class="lead">The Postgres backend for teams building with AI. Agents move fast, people approve what matters, and every change leaves a history nobody can quietly rewrite.</p>
+          <div class="cta">
+            <a class="button primary big" href="/signup">Start your project</a>
+            <a class="button big" href="#agents">See how it works</a>
+          </div>
+          <p class="fine">Free to run yourself: one .NET app and PostgreSQL. Your data stays in your region.</p>
+        </div>
+
+        <!-- A working example: landing.js makes the buttons decide the change and add to the chain. -->
+        <figure class="ask" data-demo aria-label="Try it: an agent's change waiting for your approval">
+          <div class="ask-octa"></div>
+          <div class="ask-head">
+            <span class="ask-who"><i data-icon="robot" data-size="18"></i>billing agent</span>
+            <span class="tag wait" data-demo-state role="status">Waiting for you</span>
+          </div>
+          <div class="ask-change">
+            <code>credit_limit</code>
+            <p><s>5,000</s><i data-icon="arrow-right" data-size="26"></i><strong>50,000</strong></p>
+          </div>
+          <p class="ask-why">The customer asked for a higher limit before a large order.</p>
+          <div class="ask-actions" data-demo-actions>
+            <button type="button" class="btn approve" data-demo-approve>Approve</button>
+            <button type="button" class="btn" data-demo-reject>Reject</button>
+            <span class="ask-hint">Go on, try it.</span>
+          </div>
+          <ol class="chain" data-demo-chain aria-label="Audit log">
+            <li><b>#2,479</b><span>added by a person</span><code>a91c…77e0</code></li>
+            <li><b>#2,480</b><span>proposed by an agent</span><code>4e07…b3d2</code></li>
+            <li class="next"><b>#2,481</b><span>your decision</span></li>
+          </ol>
+        </figure>
+      </div>
+    </section>
+
+    <ul class="speaks" aria-label="Supported technologies">
+      <li>PostgreSQL</li><li>REST</li><li>GraphQL</li><li>MCP</li><li>Agent2Agent</li>
+    </ul>
+
+    <section id="agents" class="section">
+      <h2>Built for agents, governed by people</h2>
+      <p class="section-lead">Give an agent a key with exactly the grants it needs. It can read and propose; you decide what changes.</p>
+      <ol class="moves">
+        <li>
+          <h3>The agent proposes.</h3>
+          <p>Over MCP, A2A or REST, with a reason. Writes its grant holds for approval become proposals.</p>
+        </li>
+        <li>
+          <h3>A person decides.</h3>
+          <p>Approve or reject in the studio. A proposal made against an out-of-date row is never applied.</p>
+        </li>
+        <li>
+          <h3>Everything is recorded.</h3>
+          <p>Each change lands in a hash-chained log with before and after. Read any row as it was at any point.</p>
+        </li>
+      </ol>
+      <div class="trio">
+        <article class="lacquer"><i data-icon="plugs" data-size="26"></i><h3>MCP</h3><p>Connect Claude or any MCP client. There is no approve tool: approving needs a person.</p></article>
+        <article class="lacquer"><i data-icon="robot" data-size="26"></i><h3>Agent2Agent</h3><p>Each project publishes an agent card. Other agents send it tasks; agents here hand work to other agents, with approval.</p></article>
+        <article class="lacquer"><i data-icon="seal-check" data-size="26"></i><h3>Audit you can check</h3><p>One click checks the whole log and every row against it, and names anything changed around it.</p></article>
+      </div>
+    </section>
+
+    <section id="features" class="section">
+      <h2>Everything a backend needs</h2>
+      <p class="section-lead">The parts you would expect from a modern backend platform, in one deployable app.</p>
+      <div class="bento">
+        <article class="lacquer big">
+          <h3>Tables and REST</h3>
+          <p>Typed tables with versioned rows, a REST API generated for every table, filters, and offline sync with conflict detection.</p>
+          <div class="mini-table" aria-hidden="true">
+            <div><span>id</span><span>city</span><span>status</span><span>version</span></div>
+            <div><code>ACC-118</code><span>London</span><em>active</em><code>4</code></div>
+            <div><code>ACC-119</code><span>Toronto</span><em>trial</em><code>1</code></div>
+            <div><code>ACC-120</code><span>Singapore</span><em>in review</em><code>2</code></div>
+            <div><code>ACC-121</code><span>Berlin</span><em>trial</em><code>1</code></div>
+            <div><code>ACC-122</code><span>São Paulo</span><em>active</em><code>6</code></div>
+          </div>
+        </article>
+        <article class="lacquer wide">
+          <h3>Realtime</h3>
+          <p>Live row changes, broadcast messages and presence over one stream, replayable from any point.</p>
+          <ul class="mini-stream" data-stream aria-hidden="true">
+            <li><em class="agent">agent</em><code>update</code> ACC-118</li>
+            <li><em>person</em><code>approve</code> ACC-118</li>
+          </ul>
+        </article>
+        <article class="lacquer"><i data-icon="globe-hemisphere-west" data-size="26"></i><h3>Data residency</h3><p>A deployment serves one region. Projects are pinned to it, and requests for data held elsewhere are refused.</p></article>
+        <article class="lacquer"><i data-icon="folder" data-size="26"></i><h3>Storage</h3><p>Public and private buckets, size and type limits, signed links that expire. Every upload is audited with its SHA-256.</p></article>
+        <article class="lacquer"><i data-icon="webhooks-logo" data-size="26"></i><h3>Webhooks</h3><p>Every change, posted in order and signed, retried with back-off until it lands. Nothing is skipped.</p></article>
+        <article class="lacquer"><i data-icon="tray-arrow-down" data-size="26"></i><h3>Import</h3><p>Bring tables in from a SQL dump, a CSV, or a live PostgreSQL, SQL Server, MySQL or SQLite database. Preview first.</p></article>
+        <article class="lacquer"><i data-icon="tree-structure" data-size="26"></i><h3>Projects and schemas</h3><p>Every project is its own database. Schemas group tables inside it, and keys can be granted a whole schema.</p></article>
+        <article class="lacquer"><i data-icon="users" data-size="26"></i><h3>Teams and SSO</h3><p>Organisations with owners, admins and members, email invitations, and single sign-on with Entra ID, Okta, Google or any OpenID Connect provider.</p></article>
+      </div>
+    </section>
+
+    <section id="compare" class="section">
+      <h2>How Anchorbase compares with Supabase</h2>
+      <p class="section-lead">Supabase is a mature, general-purpose Postgres platform. Anchorbase is newer and narrower: it is built for teams whose data is changed by AI agents.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>What you need</th><th>Supabase</th><th>Anchorbase</th></tr></thead>
+          <tbody>
+            <tr><td>PostgreSQL with full SQL</td><td class="yes">Yes, direct</td><td class="part">A SQL editor: queries with all of PostgreSQL; INSERT, UPDATE, DELETE and table changes go through the audit log. No SQL functions, triggers or extensions</td></tr>
+            <tr><td>Auto-generated REST API</td><td class="yes">Yes (PostgREST, joins, rich filters)</td><td class="yes">Yes (the same filters, order, paging and select; joins via GraphQL)</td></tr>
+            <tr><td>GraphQL</td><td class="yes">Yes (pg_graphql)</td><td class="yes">Yes, same shape, with approvals and audit on every mutation</td></tr>
+            <tr><td>Auth for your app's users</td><td class="yes">Yes, with many providers, MFA, row-level security</td><td class="yes">Yes: email and password, magic links, Google, GitHub, Microsoft, any OpenID Connect provider, authenticator MFA, and owner-based row rules</td></tr>
+            <tr><td>Team accounts and SSO for the dashboard</td><td class="yes">Yes (SSO on paid plans)</td><td class="yes">Yes, OIDC per organisation</td></tr>
+            <tr><td>Storage, realtime, webhooks</td><td class="yes">Yes</td><td class="yes">Yes</td></tr>
+            <tr><td>Vectors and similarity search</td><td class="yes">Yes</td><td class="yes">Yes</td></tr>
+            <tr><td>Edge functions, cron</td><td class="yes">Yes</td><td class="yes">Yes: JavaScript functions in a sandbox, on request or on a cron schedule, writing through the audit log</td></tr>
+            <tr><td>Agent changes wait for a person</td><td class="no">Build it yourself</td><td class="yes">Built in, per table</td></tr>
+            <tr><td>Tamper-evident audit of every row change</td><td class="part">Build it yourself (triggers, audit extensions)</td><td class="yes">Built in, hash-chained, verifiable</td></tr>
+            <tr><td>Read a row as it was at any point</td><td class="part">Point-in-time recovery of the whole database</td><td class="yes">Per row, from the audit log</td></tr>
+            <tr><td>MCP</td><td class="yes">For developers to manage projects</td><td class="yes">For agents to work with data, under grants</td></tr>
+            <tr><td>Agent2Agent</td><td class="no">No</td><td class="yes">Server and handoffs, approval-gated</td></tr>
+            <tr><td>Maturity and ecosystem</td><td class="yes">Large, production-proven</td><td class="no">Early preview</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="fine">Based on public documentation as of December 2026. Check both for the latest.</p>
+    </section>
+
+    <section class="final">
+      <div class="silk" aria-hidden="true"><canvas data-silk></canvas></div>
+      <div class="final-inner">
+        <h2 class="display">Start with one project</h2>
+        <p>Sign up, create a project, import a table, and give your first agent a key.</p>
+        <a class="button primary big" href="/signup">Create your account</a>
+      </div>
+      <div class="final-octa"></div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <span>Anchorbase · early preview</span>
+    <span><a href="/login">Sign in</a> <a href="/signup">Sign up</a></span>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,14 @@
+**
+!src/Anchorbase.Api
+!scripts/demo
+**/bin
+**/obj
+**/*.db
+**/*.db-shm
+**/*.db-wal
+# What the app writes while it runs in development: files, keys, emails.
+src/Anchorbase.Api/[Dd]ata/files
+src/Anchorbase.Api/[Dd]ata/keys
+src/Anchorbase.Api/[Dd]ata/outbox
+# Local development's keys and passwords do not belong in an image.
+**/appsettings.Development.json

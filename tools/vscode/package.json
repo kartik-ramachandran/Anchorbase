@@ -1,0 +1,125 @@
+{
+  "name": "anchorbase",
+  "displayName": "Anchorbase",
+  "description": "Browse an Anchorbase project from VS Code: tables, gold tables, approvals and the audit log; run read-only SQL on silver, search by meaning, and connect VS Code's agents to the project over MCP.",
+  "version": "0.1.0",
+  "publisher": "anchorbase",
+  "license": "AGPL-3.0-only",
+  "engines": { "vscode": "^1.100.0" },
+  "categories": ["Other", "Data Science", "AI"],
+  "main": "./out/extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "configuration": {
+      "title": "Anchorbase",
+      "properties": {
+        "anchorbase.url": {
+          "type": "string",
+          "default": "http://localhost:5310",
+          "description": "The address of the Anchorbase deployment (the region that holds your project)."
+        },
+        "anchorbase.rows": {
+          "type": "number",
+          "default": 50,
+          "description": "How many rows to show when opening a table."
+        }
+      }
+    },
+    "viewsContainers": {
+      "activitybar": [
+        { "id": "anchorbase", "title": "Anchorbase", "icon": "media/anchor.svg" }
+      ]
+    },
+    "views": {
+      "anchorbase": [
+        { "id": "anchorbase.project", "name": "Project", "contextualTitle": "Anchorbase" }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "anchorbase.project",
+        "contents": "Connect to an Anchorbase project with its address and a project key.\n[Connect](command:anchorbase.connect)"
+      }
+    ],
+    "icons": {
+      "anchorbase-arrows-clockwise": { "description": "Phosphor: arrows-clockwise", "default": { "fontPath": "media/phosphor.woff", "fontCharacter": "\\e094" } },
+      "anchorbase-chart-bar": { "description": "Phosphor: chart-bar", "default": { "fontPath": "media/phosphor.woff", "fontCharacter": "\\e150" } },
+      "anchorbase-check": { "description": "Phosphor: check", "default": { "fontPath": "media/phosphor.woff", "fontCharacter": "\\e182" } },
+      "anchorbase-database": { "description": "Phosphor: database", "default": { "fontPath": "media/phosphor.woff", "fontCharacter": "\\e1de" } },
+      "anchorbase-git-pull-request": { "description": "Phosphor: git-pull-request", "default": { "fontPath": "media/phosphor.woff", "fontCharacter": "\\e282" } },
+      "anchorbase-globe": { "description": "Phosphor: globe", "default": { "fontPath": "media/phosphor.woff", "fontCharacter": "\\e288" } },
+      "anchorbase-info": { "description": "Phosphor: info", "default": { "fontPath": "media/phosphor.woff", "fontCharacter": "\\e2ce" } },
+      "anchorbase-magnifying-glass": { "description": "Phosphor: magnifying-glass", "default": { "fontPath": "media/phosphor.woff", "fontCharacter": "\\e30c" } },
+      "anchorbase-play": { "description": "Phosphor: play", "default": { "fontPath": "media/phosphor.woff", "fontCharacter": "\\e3d0" } },
+      "anchorbase-plug": { "description": "Phosphor: plug", "default": { "fontPath": "media/phosphor.woff", "fontCharacter": "\\e946" } },
+      "anchorbase-robot": { "description": "Phosphor: robot", "default": { "fontPath": "media/phosphor.woff", "fontCharacter": "\\e762" } },
+      "anchorbase-scroll": { "description": "Phosphor: scroll", "default": { "fontPath": "media/phosphor.woff", "fontCharacter": "\\eb7a" } },
+      "anchorbase-seal-check": { "description": "Phosphor: seal-check", "default": { "fontPath": "media/phosphor.woff", "fontCharacter": "\\e606" } },
+      "anchorbase-shield-check": { "description": "Phosphor: shield-check", "default": { "fontPath": "media/phosphor.woff", "fontCharacter": "\\e40c" } },
+      "anchorbase-sparkle": { "description": "Phosphor: sparkle", "default": { "fontPath": "media/phosphor.woff", "fontCharacter": "\\e6a2" } },
+      "anchorbase-table": { "description": "Phosphor: table", "default": { "fontPath": "media/phosphor.woff", "fontCharacter": "\\e476" } },
+      "anchorbase-textbox": { "description": "Phosphor: textbox", "default": { "fontPath": "media/phosphor.woff", "fontCharacter": "\\eb0a" } },
+      "anchorbase-user": { "description": "Phosphor: user", "default": { "fontPath": "media/phosphor.woff", "fontCharacter": "\\e4c2" } },
+      "anchorbase-warning": { "description": "Phosphor: warning", "default": { "fontPath": "media/phosphor.woff", "fontCharacter": "\\e4e0" } },
+      "anchorbase-x": { "description": "Phosphor: x", "default": { "fontPath": "media/phosphor.woff", "fontCharacter": "\\e4f6" } }
+    },
+    "commands": [
+      { "command": "anchorbase.connect", "title": "Connect to a project", "category": "Anchorbase", "icon": "$(anchorbase-plug)" },
+      { "command": "anchorbase.disconnect", "title": "Disconnect", "category": "Anchorbase" },
+      { "command": "anchorbase.refresh", "title": "Refresh", "category": "Anchorbase", "icon": "$(anchorbase-arrows-clockwise)" },
+      { "command": "anchorbase.openRows", "title": "Show rows", "category": "Anchorbase" },
+      { "command": "anchorbase.openGold", "title": "Show gold table", "category": "Anchorbase" },
+      { "command": "anchorbase.verifyGold", "title": "Check gold table against the audit chain", "category": "Anchorbase" },
+      { "command": "anchorbase.runSql", "title": "Run SQL on silver", "category": "Anchorbase", "icon": "$(anchorbase-play)" },
+      { "command": "anchorbase.search", "title": "Search by meaning", "category": "Anchorbase", "icon": "$(anchorbase-magnifying-glass)" },
+      { "command": "anchorbase.approve", "title": "Approve", "category": "Anchorbase", "icon": "$(anchorbase-check)" },
+      { "command": "anchorbase.reject", "title": "Reject", "category": "Anchorbase", "icon": "$(anchorbase-x)" },
+      { "command": "anchorbase.verifyAudit", "title": "Verify the audit chain", "category": "Anchorbase", "icon": "$(anchorbase-shield-check)" },
+      { "command": "anchorbase.openStudio", "title": "Open the studio", "category": "Anchorbase", "icon": "$(anchorbase-globe)" },
+      { "command": "anchorbase.configureMcp", "title": "Connect VS Code agents (MCP)", "category": "Anchorbase", "icon": "$(anchorbase-robot)" }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "anchorbase.refresh", "when": "view == anchorbase.project", "group": "navigation@1" },
+        { "command": "anchorbase.search", "when": "view == anchorbase.project && anchorbase.connected", "group": "navigation@2" },
+        { "command": "anchorbase.openStudio", "when": "view == anchorbase.project && anchorbase.connected", "group": "navigation@3" },
+        { "command": "anchorbase.verifyAudit", "when": "view == anchorbase.project && anchorbase.connected" },
+        { "command": "anchorbase.configureMcp", "when": "view == anchorbase.project && anchorbase.connected" },
+        { "command": "anchorbase.connect", "when": "view == anchorbase.project" },
+        { "command": "anchorbase.disconnect", "when": "view == anchorbase.project && anchorbase.connected" }
+      ],
+      "view/item/context": [
+        { "command": "anchorbase.openRows", "when": "view == anchorbase.project && viewItem == table", "group": "inline" },
+        { "command": "anchorbase.search", "when": "view == anchorbase.project && viewItem == vectorTable" },
+        { "command": "anchorbase.openRows", "when": "view == anchorbase.project && viewItem == vectorTable" },
+        { "command": "anchorbase.openGold", "when": "view == anchorbase.project && viewItem == gold", "group": "inline" },
+        { "command": "anchorbase.verifyGold", "when": "view == anchorbase.project && viewItem == gold" },
+        { "command": "anchorbase.approve", "when": "view == anchorbase.project && viewItem == proposal", "group": "inline@1" },
+        { "command": "anchorbase.reject", "when": "view == anchorbase.project && viewItem == proposal", "group": "inline@2" }
+      ],
+      "editor/title": [
+        { "command": "anchorbase.runSql", "when": "editorLangId == sql && anchorbase.connected", "group": "navigation" }
+      ],
+      "commandPalette": [
+        { "command": "anchorbase.openRows", "when": "false" },
+        { "command": "anchorbase.openGold", "when": "false" },
+        { "command": "anchorbase.verifyGold", "when": "false" },
+        { "command": "anchorbase.approve", "when": "false" },
+        { "command": "anchorbase.reject", "when": "false" }
+      ]
+    },
+    "keybindings": [
+      { "command": "anchorbase.runSql", "key": "ctrl+enter", "mac": "cmd+enter", "when": "editorLangId == sql && anchorbase.connected" }
+    ]
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -w -p .",
+    "package": "npx --yes @vscode/vsce package --no-dependencies --allow-missing-repository"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "~1.100.0",
+    "typescript": "^5.9.0"
+  }
+}

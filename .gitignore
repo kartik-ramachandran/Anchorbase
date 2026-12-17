@@ -1,0 +1,19 @@
+bin/
+obj/
+*.db
+*.db-shm
+*.db-wal
+.vs/
+.idea/
+*.user
+TestResults/
+node_modules/
+*.vsix
+.env
+
+# What the app writes while it runs: files, keys, emails, dev credentials. Never commit these.
+# (src/Anchorbase.Api/Data also holds source code, and Windows treats data and Data as one folder.)
+/data/
+/src/Anchorbase.Api/[Dd]ata/files/
+/src/Anchorbase.Api/[Dd]ata/keys/
+/src/Anchorbase.Api/[Dd]ata/outbox/

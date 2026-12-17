@@ -1,0 +1,68 @@
+# Try Anchorbase on your own machine:
+#
+#   docker compose up -d              start it, then open http://localhost:5310
+#   docker compose run --rm demo      the 60-second demo
+#   docker compose down               stop it (add -v to delete its data too)
+#
+# The keys and passwords below are published in this file, so everything listens on this machine only. For a real
+# deployment see docs/DEPLOYMENT.md. To work on the code instead: docker compose up -d postgres, then dotnet run.
+services:
+  app:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development # Shows the emails it would have sent, at /dev/outbox.
+      ConnectionStrings__Anchorbase: Host=postgres;Database=anchorbase;Username=anchorbase;Password=anchorbase-dev;GSS Encryption Mode=Disable
+      Anchorbase__Region: ${ANCHORBASE_REGION:-local}
+      Anchorbase__AdminKey: dev-admin-key
+      Anchorbase__SigningKey: dev-signing-key-change-me-in-production
+      Anchorbase__PublicUrl: http://localhost:${ANCHORBASE_PORT:-5310}
+      Anchorbase__AllowPrivateNetworkTargets: "true"
+      # Kafka clients on this machine: bootstrap.servers=localhost:9092, SASL/PLAIN, a project key as the password.
+      Anchorbase__Streams__Kafka__Enabled: "true"
+      Anchorbase__Streams__Kafka__AdvertisedHost: ${KAFKA_ADVERTISED_HOST:-localhost}
+      Anchorbase__Streams__Kafka__AdvertisedPort: ${KAFKA_PORT:-9092}
+    ports:
+      - "127.0.0.1:${ANCHORBASE_PORT:-5310}:8080"
+      - "127.0.0.1:${KAFKA_PORT:-9092}:9092"
+    volumes:
+      - anchorbase-data:/data
+    restart: unless-stopped
+
+  # With pgvector, for similarity search. On port 5433, so it never clashes with another PostgreSQL on this machine.
+  postgres:
+    image: pgvector/pgvector:pg17
+    # Every project gets a database of its own, each with a small connection pool: allow room for many.
+    command: ["postgres", "-c", "max_connections=400"]
+    environment:
+      POSTGRES_USER: anchorbase
+      POSTGRES_PASSWORD: anchorbase-dev
+      POSTGRES_DB: anchorbase
+    ports:
+      - "127.0.0.1:${ANCHORBASE_PG_PORT:-5433}:5432"
+    volumes:
+      - anchorbase-pg:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP: while a new database is being set up, the server only answers on its socket.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U anchorbase"]
+      interval: 2s
+      retries: 30
+    restart: unless-stopped
+
+  demo:
+    build: scripts/demo
+    profiles: [demo]
+    depends_on:
+      app:
+        condition: service_started
+    environment:
+      ANCHORBASE_URL: http://app:8080
+      ANCHORBASE_STUDIO: http://localhost:${ANCHORBASE_PORT:-5310}
+      ANCHORBASE_ADMIN_KEY: dev-admin-key
+      DATABASE_URL: postgres://anchorbase:anchorbase-dev@postgres/anchorbase
+
+volumes:
+  anchorbase-pg:
+  anchorbase-data:

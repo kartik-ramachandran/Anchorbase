@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <script src="/icons.js"></script>
+  <script src="/theme.js"></script>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Anchorbase</title>
+  <link rel="icon" type="image/svg+xml" href="/anchor.svg">
+  <link rel="preload" href="/fonts/mona-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/design.css">
+  <link rel="stylesheet" href="/site.css">
+  <script src="/silk.js" defer></script>
+  <script src="/mascot.js"></script>
+</head>
+<body class="auth-page">
+  <div class="auth-side">
+    <div class="auth-top">
+      <a class="logo" href="/" aria-label="Anchorbase home">
+        <img src="/anchor.svg" width="28" height="28" alt="" aria-hidden="true">
+        <span>Anchorbase</span>
+      </a>
+      <button class="theme-toggle" type="button" data-theme-toggle aria-label="Switch light or dark"></button>
+    </div>
+    <main id="auth" class="auth-card"></main>
+  </div>
+  <div class="auth-art" aria-hidden="true">
+    <div class="silk"><canvas data-silk></canvas></div>
+    <div class="auth-octa"></div>
+    <p class="display">Let agents build.<br>Stay in control.</p>
+  </div>
+  <script src="/auth.js"></script>
+</body>
+</html>

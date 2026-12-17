@@ -1,0 +1,48 @@
+{
+  "Label": "readme-bulk",
+  "Seconds": 15,
+  "Concurrency": 4,
+  "at": "2026-12-10T01:32:52.8179243Z",
+  "environment": {
+    "machine": "local",
+    "os": "Microsoft Windows 10.0.26200",
+    "cpus": 32,
+    "memoryGb": 95.8,
+    "dotnet": "10.0.16",
+    "anchorbase": "http://127.0.0.1:5310",
+    "postgrest": "http://127.0.0.1:3001",
+    "bulkRowsPerRequest": 500
+  },
+  "results": [
+    {
+      "Target": "anchorbase",
+      "Scenario": "bulk",
+      "Ok": 229,
+      "Failed": 0,
+      "Seconds": 15.1,
+      "Concurrency": 4,
+      "Rps": 15.1,
+      "P50": 253.4,
+      "P95": 306.4,
+      "P99": 393.9,
+      "Max": 395.1,
+      "Error": null,
+      "Probe": false
+    },
+    {
+      "Target": "postgrest",
+      "Scenario": "bulk",
+      "Ok": 2245,
+      "Failed": 0,
+      "Seconds": 15,
+      "Concurrency": 4,
+      "Rps": 149.5,
+      "P50": 24.2,
+      "P95": 38.6,
+      "P99": 55.3,
+      "Max": 110.6,
+      "Error": null,
+      "Probe": false
+    }
+  ]
+}

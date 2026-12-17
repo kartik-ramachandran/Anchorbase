@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Anchorbase.Api/Anchorbase.Api.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Anchorbase.Tests/Anchorbase.Tests.csproj" />
+  </Folder>
+</Solution>

@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Anchorbase: let AI agents change your business data, safely</title>
+<meta name="description" content="Anchorbase is an open-source backend on PostgreSQL for teams putting AI agents to work on real data. Agents propose, people approve, every change is hash-chained, and edits made around it are caught.">
+<meta property="og:title" content="Anchorbase: let AI agents change your business data, safely">
+<meta property="og:description" content="Agents propose, people approve, every change is hash-chained, and edits made around it are caught. Open source, on PostgreSQL.">
+<meta property="og:image" content="https://kartik-ramachandran.github.io/Anchorbase/img/landing.webp">
+<meta name="theme-color" content="#07150f">
+<link rel="icon" href="assets/anchor.svg" type="image/svg+xml">
+<script>try { if (localStorage.getItem('anchorbase.theme') === 'light') document.documentElement.dataset.theme = 'light'; } catch {}</script>
+<link rel="preload" href="fonts/mona-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="assets/design.css">
+<link rel="stylesheet" href="assets/page.css">
+<script src="assets/silk.js" defer></script>
+<script src="assets/mascot.js" defer></script>
+<script src="assets/page.js" defer></script>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-github" viewBox="0 0 24 24"><path fill="currentColor" d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.87-1.37-3.87-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.7 5.39-5.26 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 3 4.5 6v5.5c0 4.6 3.1 8.4 7.5 9.5 4.4-1.1 7.5-4.9 7.5-9.5V6L12 3Zm-3.2 9.2 2.2 2.2 4.4-4.6"/></symbol>
+    <symbol id="i-chain" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M10 14a4.5 4.5 0 0 0 6.4 0l3.2-3.2a4.5 4.5 0 0 0-6.4-6.4l-1 1M14 10a4.5 4.5 0 0 0-6.4 0l-3.2 3.2a4.5 4.5 0 0 0 6.4 6.4l1-1"/></symbol>
+    <symbol id="i-robot" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 3v4M9 12h.01M15 12h.01M9 16h6"/></g></symbol>
+    <symbol id="i-person" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4.5 20.5a7.5 7.5 0 0 1 15 0"/></g></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="m8 7-5 5 5 5M16 7l5 5-5 5M13.5 4l-3 16"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></g></symbol>
+    <symbol id="i-scales" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 3v18M7 21h10M5 7h14M5 7l-3 7a3.5 3.5 0 0 0 6 0L5 7Zm14 0-3 7a3.5 3.5 0 0 0 6 0l-3-7Z"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3Z"/></g></symbol>
+    <symbol id="i-waves" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M3 8c3-3 6 3 9 0s6 3 9 0M3 13c3-3 6 3 9 0s6 3 9 0M3 18c3-3 6 3 9 0s6 3 9 0"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></symbol>
+    <symbol id="i-db" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8"><ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v13c0 1.7 3.6 3 8 3s8-1.3 8-3v-13M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></g></symbol>
+  </defs>
+</svg>
+
+<header class="top">
+  <div class="wrap">
+    <a class="logo" href="#"><img src="assets/anchor.svg" alt="" width="28" height="28">Anchorbase</a>
+    <nav aria-label="Sections">
+      <a href="#why">Why</a>
+      <a href="#how">How it works</a>
+      <a href="#architecture">Architecture</a>
+      <a href="#teams">For your team</a>
+      <a href="#screens">Screens</a>
+      <a href="#compare">Compare</a>
+      <a href="#start">Get started</a>
+    </nav>
+    <div class="end">
+      <button class="theme-toggle" type="button" data-theme-toggle aria-label="Switch theme"></button>
+      <a class="button primary" href="https://github.com/kartik-ramachandran/Anchorbase"><svg><use href="#i-github"/></svg>GitHub</a>
+    </div>
+  </div>
+</header>
+
+<main>
+
+<!-- ============================================================== Hero -->
+<section class="hero">
+  <div class="silk"><canvas data-silk></canvas></div>
+  <div class="wrap">
+    <div>
+      <span class="eyebrow">Open source · on PostgreSQL</span>
+      <h1 class="display">Let AI agents change your business data. <em>Safely.</em></h1>
+      <p class="lede">Anchorbase is a backend for teams putting agents to work on real records. <b>Agents propose, people approve, every change is signed and hash-chained,</b> and an edit made around the system is caught, down to the field.</p>
+      <div class="ctas">
+        <a class="button big primary" href="#start">Get started</a>
+        <a class="button big" href="#how">See how it works</a>
+      </div>
+      <div class="facts">
+        <span class="fact"><b>AGPL-3.0</b> licensed</span>
+        <span class="fact"><b>.NET 10</b> + PostgreSQL 15+</span>
+        <span class="fact"><b>MCP</b> · A2A · REST · GraphQL · Kafka</span>
+        <span class="fact"><b>105</b> integration tests</span>
+        <span class="fact">Early preview</span>
+      </div>
+    </div>
+    <div class="stage">
+      <div class="octa-spot"></div>
+      <div class="ask" aria-label="An example approval you can try">
+        <div class="who"><svg width="18" height="18"><use href="#i-robot"/></svg>billing agent<span class="tag">Waiting for you</span></div>
+        <div class="field">customers / CUS-118 · credit_limit</div>
+        <div class="change"><s>5,000</s><span aria-hidden="true">→</span><b>50,000</b></div>
+        <p class="why">“The customer asked for a higher limit before a large order.”</p>
+        <div class="acts">
+          <button class="btn approve" type="button" data-approve>Approve</button>
+          <button class="btn danger" type="button" data-reject>Reject</button>
+          <span class="note">Go on, try it.</span>
+        </div>
+        <div class="chain">
+          <span><b>#2,479</b> record.created · a person <i>a91c…77e0</i></span>
+          <span><b>#2,480</b> proposal.created · billing agent <i>4e07…b3d2</i></span>
+          <span class="pending"><b>#2,481</b> your decision <i>…</i></span>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================== Why -->
+<section class="section" id="why">
+  <div class="wrap">
+    <span class="eyebrow">Why it exists</span>
+    <h2 class="rise">Agents are starting to write to the systems that run the business.</h2>
+    <p class="intro rise">Backends were built for two kinds of caller: an app you wrote, and a person you trust. An agent is neither. It is fast, usually right, sometimes confidently wrong, and it will act on whatever access it is given. Three things go wrong first.</p>
+    <div class="grid g3 risk">
+      <div class="card rise"><span class="num">01</span><h3>A confident mistake lands in production</h3><p class="muted">An agent raises a credit limit tenfold, writes off the wrong invoice, or overwrites a figure someone checked yesterday. Nothing stood between its decision and your data.</p></div>
+      <div class="card rise"><span class="num">02</span><h3>Nobody can say who changed it, or why</h3><p class="muted">Months later an auditor, a customer or a regulator asks. Application logs are partial, and agents rarely leave their reasoning anywhere a person can find it.</p></div>
+      <div class="card rise"><span class="num">03</span><h3>Someone goes around the system</h3><p class="muted">A script, a support engineer or a compromised credential edits the database directly. The application never sees it, so nothing records it.</p></div>
+    </div>
+    <div class="card lit rise" style="margin-top:18px">
+      <h3>The idea</h3>
+      <p class="muted" style="margin:0">Treat an agent as its own kind of caller, with exactly the access it is granted. Let its changes wait for a person wherever mistakes are expensive. Record every change, by anyone, with its reason, in a log that cannot be quietly rewritten. Then check the data against that log, so a change made around the system is found. Everything else a backend needs (tables, an API, sign-in, storage, realtime, functions, streams) comes with it, in the shape teams already know from Supabase.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================== How it works -->
+<section class="section" id="how">
+  <div class="wrap">
+    <span class="eyebrow">How it works</span>
+    <h2 class="rise">Propose, decide, record, check.</h2>
+    <p class="intro rise">The whole demo takes thirty seconds and is a real run: a real agent call over MCP and a real edit in the database. You can run it yourself with <code>docker compose run --rm demo</code>.</p>
+    <div class="how">
+      <ol class="steps rise">
+        <li><b>The agent asks, with a reason.</b><span>Over MCP, REST, GraphQL or Agent2Agent. Its key grants it exactly what it may read and change, table by table.</span></li>
+        <li><b>The change is held.</b><span>On tables marked “needs approval”, the agent gets <code>202</code> and a proposal. Nothing changes yet. Agents can never approve, their own changes or anyone's.</span></li>
+        <li><b>A person decides.</b><span>The studio shows what would change, from what to what, and why. A proposal for a row that has moved on since is refused, so old proposals never overwrite newer work.</span></li>
+        <li><b>It is applied and recorded together.</b><span>The row, its typed SQL copy and an audit entry commit in one transaction. The entry carries who, what, before, after and why, and its hash covers the entry before it.</span></li>
+        <li><b>The check finds what went around it.</b><span>One click walks the chain and compares every row with what the log says it should be. A field edited directly in the database is named, with both values.</span></li>
+      </ol>
+      <div class="terminal rise"><img src="img/demo.gif" width="900" height="590" alt="The demo in a terminal: an agent asks to raise a credit limit from $5,000 to $50,000; it is held; the agent cannot approve it; a person rejects it; someone edits the database directly; Anchorbase catches it and names the field."></div>
+    </div>
+
+    <h3 class="rise" style="margin-top:70px">Every door leads down the same path</h3>
+    <p class="muted rise" style="max-width:780px">There is no back way in for a favoured client. A change from the studio, an agent, your app's users, a SQL statement, an edge function or an import takes the same steps, so the rules and the record are the same for all of them.</p>
+    <div class="flow rise" role="img" aria-label="The write path: callers on the left, the checks in the middle, and what happens after a change on the right">
+      <div class="col">
+        <div class="lane-title">Who asks</div>
+        <div class="box">Agents<small>MCP · REST · Agent2Agent</small></div>
+        <div class="box">People<small>the studio · SQL editor · Octa</small></div>
+        <div class="box">Your app's users<small>REST · GraphQL · realtime · sync</small></div>
+        <div class="box">Code<small>edge functions · jobs · imports · Kafka clients</small></div>
+      </div>
+      <div class="arrow" aria-hidden="true">→</div>
+      <div class="col">
+        <div class="lane-title">Every change</div>
+        <div class="box">1 · Who is asking<small>a key, session or app-user token becomes a principal</small></div>
+        <div class="box">2 · May they<small>the grant for that table: refused, applied, or held</small></div>
+        <div class="box">3 · Is it valid<small>types, required fields, allowed values, references, base version</small></div>
+        <div class="box held">4 · Held for a person<small>a proposal with its reason, if the grant needs approval</small></div>
+        <div class="box key">5 · One transaction<small>row + typed SQL copy + hash-chained audit entry, in order per project</small></div>
+      </div>
+      <div class="arrow" aria-hidden="true">→</div>
+      <div class="col">
+        <div class="lane-title">Afterwards, from the log</div>
+        <div class="box">Realtime and webhooks<small>in order, with retries</small></div>
+        <div class="box">Streams<small>every table is a topic of its changes</small></div>
+        <div class="box">Gold tables<small>aggregates kept current, checkable against the chain</small></div>
+        <div class="box">Embeddings<small>vectors for rows whose text changed</small></div>
+        <div class="box">The lake<small>the log exported to Parquet, outside the database</small></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================== Architecture -->
+<section class="section" id="architecture">
+  <div class="wrap">
+    <span class="eyebrow">Architecture and technical detail</span>
+    <h2 class="rise">One stateless .NET process, PostgreSQL underneath.</h2>
+    <p class="intro rise">Anchorbase is a single ASP.NET Core application: the API, the studio and the background workers. Run one, or as many as you like behind a load balancer; they coordinate through the database. Each project gets a PostgreSQL database of its own.</p>
+    <div class="layers">
+      <div class="layer rise"><h4>Server<small>.NET 10 · ASP.NET Core</small></h4><div><p>Minimal APIs for REST, GraphQL (pg_graphql-shaped), MCP over streamable HTTP, Agent2Agent, server-sent-event realtime and sync. The studio is static files. Background workers (webhooks, gold, embeddings, the lake, stream retention, the scheduler and job runner) run in every server and take turns through leases in the database.</p><div class="chips"><span class="chip">EF Core</span><span class="chip">Npgsql</span><span class="chip">stateless</span><span class="chip">LISTEN / NOTIFY</span></div></div></div>
+      <div class="layer rise"><h4>Data plane<small>per region</small></h4><div><p>Every project gets its own PostgreSQL database (like Supabase): its tables, rows, audit log, keys (hashed), proposals, files' metadata, functions and streams. A region's home database keeps the directory. Writes to one project are queued and committed in groups, many to a transaction under the project's lock, so the chain stays strictly linear without paying a disk flush per write.</p><div class="chips"><span class="chip">PostgreSQL 15+</span><span class="chip">pgvector (optional)</span><span class="chip">group commit</span><span class="chip">COPY for bulk</span></div></div></div>
+      <div class="layer rise"><h4>Control plane<small>shared by every region</small></h4><div><p>People, organisations, memberships, sessions, SSO settings, and the directory of which region holds each project and key. Encryption keys for secrets at rest live here, optionally protected by a certificate.</p><div class="chips"><span class="chip">OpenID Connect SSO</span><span class="chip">Data Protection</span></div></div></div>
+      <div class="layer rise"><h4>The audit chain<small>SHA-256</small></h4><div><p>Each entry records its sequence number, time, actor, action, table, row, the row before and after, and a detail. Its hash covers all of those, length-prefixed, and the previous entry's hash. Editing or removing any entry breaks every hash after it; the project keeps the head, so truncation shows too. The check then compares every row with the state the log implies.</p><div class="chips"><span class="chip">hash chain</span><span class="chip">row-level verification</span><span class="chip">Parquet copy</span></div></div></div>
+      <div class="layer rise"><h4>Data layers<small>bronze · silver · gold · lake</small></h4><div><p><b>Bronze</b> is the log and the raw files imports came from. <b>Silver</b> is a typed PostgreSQL table per table, written in the same transaction, for SQL and BI tools through a read-only role. <b>Gold</b> is aggregates maintained from the log, each stating the entry it is built to. <b>The lake</b> is the log as Parquet in your file store.</p></div></div>
+      <div class="layer rise"><h4>Streams and Kafka<small>wire protocol</small></h4><div><p>Topics with partitions, retention, replay and consumer groups; every table is also a stream of its changes. Kafka clients connect with a project key over SASL and get that key's grants, and an agent's messages can wait for approval like its row changes. Each partition is hash-chained. Several servers form one Kafka cluster.</p><div class="chips"><span class="chip">Produce · Fetch · groups</span><span class="chip">murmur2 partitioner</span><span class="chip">CRC32C batches</span></div></div></div>
+      <div class="layer rise"><h4>Functions, cron and jobs<small>JavaScript sandbox</small></h4><div><p>Edge functions run in an embedded JavaScript engine with no file system or .NET access, a time limit and a memory guard. They run on request, on a cron schedule, on a topic, or as background jobs with delays, retries with back-off, missed-run catch-up and per-function concurrency across servers. Their writes go through the same path, as their own agent identity.</p><div class="chips"><span class="chip">Jint</span><span class="chip">cron</span><span class="chip">leases</span></div></div></div>
+      <div class="layer rise"><h4>Regions<small>data residency</small></h4><div><p>A project lives in one region, on any cloud. A request that reaches the wrong region is refused with <code>421</code> and the right address. A project can move: its writes pause, it is copied, the receiving region checks the whole chain and records the move in it, and only then is the old copy removed.</p></div></div>
+    </div>
+
+    <div class="grid g2" style="margin-top:28px">
+      <div class="card rise">
+        <h3>Security model</h3>
+        <ul>
+          <li><b>Keys:</b> random 256-bit, shown once, stored as SHA-256 hashes; one per agent, so every action is signed with its name.</li>
+          <li><b>Passwords:</b> PBKDF2-SHA256 with 600,000 iterations, lockout, and rate-limited sign-in.</li>
+          <li><b>Sessions:</b> HTTP-only cookies, and a required header on every change so other sites cannot forge requests.</li>
+          <li><b>Outbound calls:</b> webhooks, functions' <code>fetch</code> and remote agents pass a guard that refuses private and local addresses.</li>
+          <li><b>SQL:</b> queries run as a per-project role that can only read silver; writes are re-run through Anchorbase.</li>
+          <li><b>App users:</b> per-project JWTs with rotating refresh tokens; they never reach history, the audit log or administration.</li>
+        </ul>
+      </div>
+      <div class="card rise">
+        <h3>Measured, not promised</h3>
+        <p class="muted">Same machine, same 10 million rows, 32 clients, against Supabase's data API (PostgREST). Supabase is faster; Anchorbase does more per write.</p>
+        <div class="tablewrap">
+          <table>
+            <tr><th></th><th>Anchorbase</th><th>PostgREST</th></tr>
+            <tr><td>Row by id</td><td class="num">4,515 req/s</td><td class="num">5,686 req/s</td></tr>
+            <tr><td>Filter on 2 indexes</td><td class="num">2,493 req/s</td><td class="num">4,593 req/s</td></tr>
+            <tr><td>Insert one row</td><td class="num">306 req/s</td><td class="num">4,725 req/s</td></tr>
+          </table>
+        </div>
+        <p class="small">300 audited writes a second is about 26 million a day, per project. Streams are lighter: a Kafka client produced about 36,500 messages a second and consumed about 72,000, with 12 ms median latency. <a href="https://github.com/kartik-ramachandran/Anchorbase/blob/main/docs/BENCHMARKS.md">Method and raw results</a>.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================== Stakeholders -->
+<section class="section" id="teams">
+  <div class="wrap">
+    <span class="eyebrow">For your team</span>
+    <h2 class="rise">What it changes, for each person who has a say.</h2>
+    <p class="intro rise">Putting agents on real data is not one person's decision. Here is what Anchorbase gives each of the people who will be asked about it, and what it asks of them.</p>
+    <div class="grid g3">
+      <div class="card who-card rise"><div class="ico"><svg><use href="#i-code"/></svg></div><h3>Engineering leads</h3>
+        <p class="q">“Can we build on it, and run it?”</p>
+        <ul>
+          <li>A whole backend: tables, REST, GraphQL, realtime, storage, webhooks, SQL, sign-in for your app's users, functions and jobs.</li>
+          <li>Self-hosted: one container plus PostgreSQL; <code>docker compose up</code> to try it.</li>
+          <li>Stateless servers that scale out; every project in its own database.</li>
+          <li>Imports from SQL dumps, CSV or a live database.</li>
+        </ul></div>
+      <div class="card who-card rise"><div class="ico"><svg><use href="#i-robot"/></svg></div><h3>Agent builders</h3>
+        <p class="q">“How does my agent talk to it?”</p>
+        <ul>
+          <li><b>MCP</b> tools for reading, searching, proposing changes, publishing and scheduling jobs, with no approve tool.</li>
+          <li><b>Agent2Agent</b> handoffs between agents, held for a person if you like.</li>
+          <li>Clear answers: <code>200</code> applied, <code>202</code> waiting, <code>409</code> the row moved on; the agent can read why a proposal was rejected.</li>
+          <li>Vector search over rows, embedded as they change.</li>
+        </ul></div>
+      <div class="card who-card rise"><div class="ico"><svg><use href="#i-shield"/></svg></div><h3>Security and compliance</h3>
+        <p class="q">“Can we prove what happened?”</p>
+        <ul>
+          <li>Every change, by anyone, with before, after, author and reason, in a SHA-256 hash chain.</li>
+          <li>A check that names any field edited around the system; a Parquet copy of the log outside the database.</li>
+          <li>Least-privilege keys per agent, SSO with enforced sign-in, roles for people.</li>
+          <li>Data residency by region, with moves recorded in the chain. The source is open to review.</li>
+        </ul></div>
+      <div class="card who-card rise"><div class="ico"><svg><use href="#i-person"/></svg></div><h3>Approvers and business owners</h3>
+        <p class="q">“What am I agreeing to?”</p>
+        <ul>
+          <li>An approvals queue: what would change, from what to what, and the agent's reason.</li>
+          <li>You choose per table which changes wait for a person; loosen only what has earned it.</li>
+          <li>Stale proposals are refused, so nothing old overwrites newer work.</li>
+          <li>A dropped table can be restored for 7 days, and rebuilt from the log after that.</li>
+        </ul></div>
+      <div class="card who-card rise"><div class="ico"><svg><use href="#i-chart"/></svg></div><h3>Data and analytics</h3>
+        <p class="q">“Can we use the data where we already work?”</p>
+        <ul>
+          <li>Silver: typed PostgreSQL tables for any SQL client or BI tool, with their own read-only login.</li>
+          <li>Gold aggregates kept current from the log, and checkable against it.</li>
+          <li>Streams and the Kafka protocol: every table's changes, consumable by Kafka clients.</li>
+          <li>The whole history as Parquet.</li>
+        </ul></div>
+      <div class="card who-card rise"><div class="ico"><svg><use href="#i-gear"/></svg></div><h3>Operations</h3>
+        <p class="q">“What does it take to keep it running?”</p>
+        <ul>
+          <li>PostgreSQL you already know how to back up and fail over; managed services work.</li>
+          <li>Settings by environment variable; health endpoint; workers that hand over when a server dies.</li>
+          <li>Files on disk, S3 or Azure Blob.</li>
+          <li>Honest limits, written down (below), and an implementation guide for rollout.</li>
+        </ul></div>
+    </div>
+
+    <h3 class="rise" style="margin-top:64px">A rollout that has worked: read first, then write with approval</h3>
+    <div class="phases" style="margin-top:16px">
+      <div class="phase rise"><span class="when">A day</span><b>Set up</b><span>Deploy with your own secrets and HTTPS, invite approvers, turn on SSO, choose regions.</span></div>
+      <div class="phase rise"><span class="when">Days</span><b>Model the data</b><span>Import or create tables; types, required fields and allowed values are what stop nonsense.</span></div>
+      <div class="phase rise"><span class="when">A week</span><b>Agents read</b><span>One key per agent, read grants only. Watch what it asks for in the audit log.</span></div>
+      <div class="phase rise"><span class="when">Weeks</span><b>Writes with approval</b><span>Grant writes with approval on, require a reason, agree who approves, run the check on a schedule.</span></div>
+      <div class="phase rise"><span class="when">Ongoing</span><b>Loosen what earned it</b><span>Where approvals are routine, turn approval off for that table only. Keep it where mistakes cost.</span></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================== Screens -->
+<section class="section" id="screens">
+  <div class="wrap">
+    <span class="eyebrow">The studio</span>
+    <h2 class="rise">Where the people in charge work.</h2>
+    <p class="intro rise">A browser studio for everything above, in dark and light. These are from a demo project of 1,000 customers and about 3,200 invoices. Select one to see it full size.</p>
+    <div class="shots">
+      <figure class="shot wide rise"><button type="button"><img src="img/overview.webp" width="2160" height="1350" alt="Project overview: two agent changes waiting for approval, and tiles for tables, the audit log, storage and agent keys" loading="lazy"></button><figcaption><b>Project overview.</b> What is waiting for you, and the state of everything else.</figcaption></figure>
+      <figure class="shot rise"><button type="button"><img src="img/approvals.webp" width="2160" height="1350" alt="Approvals: the billing agent asks to raise a credit limit from 5,000 to 50,000, with its reason" loading="lazy"></button><figcaption><b>Approvals.</b> Each change, from what to what, with the agent's reason.</figcaption></figure>
+      <figure class="shot rise"><button type="button"><img src="img/audit.webp" width="2160" height="1350" alt="Audit log: the check finds that customers/CUS-118 has a credit limit of 50,000 where the log says 5,000" loading="lazy"></button><figcaption><b>Audit log.</b> The check names a field changed directly in the database.</figcaption></figure>
+      <figure class="shot rise"><button type="button"><img src="img/tables.webp" width="2160" height="1350" alt="Database: the customers table with typed fields" loading="lazy"></button><figcaption><b>Database.</b> Schemas, typed tables, rows with history and as-of views.</figcaption></figure>
+      <figure class="shot rise"><button type="button"><img src="img/access.webp" width="2160" height="1350" alt="Access: owner and agent keys with each agent's grants" loading="lazy"></button><figcaption><b>Access.</b> Every key, exactly what it may do, and what needs approval.</figcaption></figure>
+      <figure class="shot rise"><button type="button"><img src="img/streams.webp" width="2160" height="1350" alt="Streams: the invoices.events topic with three partitions, messages and a consumer group" loading="lazy"></button><figcaption><b>Streams.</b> Topics, partitions, a live browser, consumer groups and the chain check.</figcaption></figure>
+      <figure class="shot rise"><button type="button"><img src="img/functions.webp" width="2160" height="1350" alt="Edge functions: a function's queued, failed and succeeded jobs, with Retry and Cancel" loading="lazy"></button><figcaption><b>Jobs.</b> Queued, failed and finished jobs; retry or cancel a failed one.</figcaption></figure>
+      <figure class="shot rise"><button type="button"><img src="img/functions-editor.webp" width="2160" height="1350" alt="Edge functions: a scheduled function's JavaScript" loading="lazy"></button><figcaption><b>Edge functions.</b> JavaScript on request, on a schedule or on a topic.</figcaption></figure>
+      <figure class="shot rise"><button type="button"><img src="img/layers.webp" width="2160" height="1350" alt="Data layers: the invoices_by_month gold table" loading="lazy"></button><figcaption><b>Data layers.</b> Gold tables built from the log, checkable against it.</figcaption></figure>
+      <figure class="shot rise"><button type="button"><img src="img/approvals-light.webp" width="2160" height="1350" alt="Approvals in the light theme" loading="lazy"></button><figcaption><b>Light theme.</b> Every screen comes in both.</figcaption></figure>
+      <figure class="shot rise"><button type="button"><img src="img/landing-light.webp" width="2160" height="1350" alt="The landing page in the light theme: Let agents build. Stay in control." loading="lazy"></button><figcaption><b>The landing page</b> your server shows before sign-in.</figcaption></figure>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================== Compare -->
+<section class="section" id="compare">
+  <div class="wrap">
+    <span class="eyebrow">Compared with Supabase</span>
+    <h2 class="rise">The same shape, with agent safety built in.</h2>
+    <p class="intro rise">Supabase is the backend most teams compare against, and it is faster, broader and far more proven. Anchorbase follows its shape (a database per project, REST, GraphQL, realtime, storage, sign-in, functions) and adds what agents need.</p>
+    <div class="tablewrap rise">
+      <table>
+        <tr><th></th><th>Supabase</th><th>Anchorbase</th></tr>
+        <tr><td>Agent changes wait for a person</td><td>Build it yourself</td><td class="yes">Built in, set per table</td></tr>
+        <tr><td>History of every row</td><td>Triggers or an extension</td><td class="yes">Built in, hash-chained</td></tr>
+        <tr><td>Finding edits made directly in the database</td><td>Build the check yourself</td><td class="yes">One click, field by field</td></tr>
+        <tr><td>MCP</td><td>For developers managing projects</td><td>For agents working with data, with no approve tool</td></tr>
+        <tr><td>Where data lives</td><td>A region per project</td><td>A region per project, and it can move</td></tr>
+        <tr><td>Kafka clients</td><td>No</td><td>Yes, the Kafka protocol with grants and approval</td></tr>
+        <tr><td>Sign-in for your app's users</td><td>Yes</td><td>Yes: email, magic links, OAuth and OIDC, MFA, row rules</td></tr>
+        <tr><td>Edge functions, cron, jobs</td><td>Yes, on Deno</td><td>Yes, JavaScript in a sandbox</td></tr>
+        <tr><td>Speed</td><td class="yes">Faster</td><td>Slower on writes (it records more)</td></tr>
+        <tr><td>Maturity</td><td class="yes">Proven, large community</td><td>Early preview</td></tr>
+      </table>
+    </div>
+    <p class="small rise">From public documentation, December 2026. <a href="https://github.com/kartik-ramachandran/Anchorbase/blob/main/docs/FEATURES.md#compared-with-supabase">The full comparison</a>.</p>
+
+    <h3 class="rise" style="margin-top:56px">Before you rely on it</h3>
+    <div class="limits" style="margin-top:14px">
+      <div class="limit rise"><b>It finds changes; it does not prevent them.</b><span>Someone with the database password can still edit rows; you will know at the next check. Keep the log's latest hash somewhere they can't reach.</span></div>
+      <div class="limit rise"><b>The check reads everything.</b><span>0.6 seconds for 3,400 rows and 3,800 log entries; large projects have not been measured.</span></div>
+      <div class="limit rise"><b>One project's writes go in order.</b><span>Through one PostgreSQL primary. Many projects spread across servers and regions; one very large project does not.</span></div>
+      <div class="limit rise"><b>The log keeps row data while it exists.</b><span>That makes recovery and the check possible, and it matters if you must erase someone's data.</span></div>
+      <div class="limit rise"><b>Streams are not Kafka's scale.</b><span>Messages are rows in the project's database. No transactions or log compaction; gzip only.</span></div>
+      <div class="limit rise"><b>It is an early preview.</b><span>Fine to try and to build on; not yet proven in production. <a href="https://github.com/kartik-ramachandran/Anchorbase/blob/main/docs/FEATURES.md#known-limits">All known limits</a>.</span></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================== Start -->
+<section class="section start" id="start">
+  <div class="silk"><canvas data-silk></canvas></div>
+  <div class="wrap">
+    <span class="eyebrow">Get started</span>
+    <h2 class="rise">Running in two minutes.</h2>
+    <p class="intro rise">All you need is Docker. Compose starts PostgreSQL 17 with pgvector next to Anchorbase; the second command runs the demo above for real.</p>
+    <div class="grid g2">
+      <div class="rise">
+<pre><code>git clone https://github.com/kartik-ramachandran/Anchorbase.git
+cd Anchorbase
+docker compose up -d
+docker compose run --rm demo</code></pre>
+        <p class="small">Then open <code>http://localhost:5310</code> and choose <b>Start your project</b>. To connect an agent over MCP:</p>
+<pre><code>claude mcp add --transport http anchorbase http://localhost:5310/mcp \
+  --header "Authorization: Bearer &lt;agent key&gt;"</code></pre>
+      </div>
+      <div class="card rise">
+        <h3>Read next</h3>
+        <ul>
+          <li><a href="https://github.com/kartik-ramachandran/Anchorbase#readme">README</a>: running it, the API, configuration, going to production.</li>
+          <li><a href="https://github.com/kartik-ramachandran/Anchorbase/blob/main/docs/IMPLEMENTATION.md">Implementation guide</a>: how it is built, deployment shapes, rollout, access design, operations.</li>
+          <li><a href="https://github.com/kartik-ramachandran/Anchorbase/blob/main/docs/DEPLOYMENT.md">Deployment</a>: servers, clouds, regions, Kafka.</li>
+          <li><a href="https://github.com/kartik-ramachandran/Anchorbase/blob/main/docs/STREAMS.md">Streams and Kafka</a>, <a href="https://github.com/kartik-ramachandran/Anchorbase/blob/main/docs/FEATURES.md">every feature</a>, <a href="https://github.com/kartik-ramachandran/Anchorbase/blob/main/docs/BENCHMARKS.md">benchmarks</a>.</li>
+        </ul>
+      </div>
+    </div>
+    <div class="license">
+      <div class="card rise"><div class="ico"><svg><use href="#i-scales"/></svg></div><h3>License: GNU AGPL v3.0</h3><p class="muted">Use it, change it and run it, at work too, for free. If you run a changed version as a service for others, share your changes' source with its users. That keeps improvements in the open, including from anyone who would host it.</p></div>
+      <div class="card rise"><div class="ico"><svg><use href="#i-github"/></svg></div><h3>Contribute</h3><p class="muted">Issues and ideas are welcome on GitHub. The 105 integration tests run on PostgreSQL and SQLite, including real Kafka clients; <a href="https://github.com/kartik-ramachandran/Anchorbase/blob/main/docs/DEVELOPMENT.md">the development guide</a> covers running them.</p></div>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    <a class="logo" href="#"><img src="assets/anchor.svg" alt="" width="24" height="24">Anchorbase</a>
+    <span>Open source under the AGPL-3.0. Type: Mona Sans and Geist Mono (SIL OFL).</span>
+    <div class="end">
+      <a href="https://github.com/kartik-ramachandran/Anchorbase">GitHub</a>
+      <a href="https://github.com/kartik-ramachandran/Anchorbase/blob/main/LICENSE">License</a>
+      <a href="https://github.com/kartik-ramachandran/Anchorbase/issues">Issues</a>
+    </div>
+  </div>
+</footer>
+
+<dialog class="view" aria-label="Screenshot">
+  <form method="dialog"><button class="btn" type="submit" style="height:38px;padding:0 16px">Close</button></form>
+  <img src="" alt="">
+  <p></p>
+</dialog>
+
+</body>
+</html>

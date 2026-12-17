@@ -1,0 +1,33 @@
+{
+  "Label": "readme-gold",
+  "Seconds": 15,
+  "Concurrency": 32,
+  "at": "2026-12-10T01:33:37.4139182Z",
+  "environment": {
+    "machine": "local",
+    "os": "Microsoft Windows 10.0.26200",
+    "cpus": 32,
+    "memoryGb": 95.8,
+    "dotnet": "10.0.16",
+    "anchorbase": "http://127.0.0.1:5310",
+    "postgrest": "http://127.0.0.1:3001",
+    "bulkRowsPerRequest": 500
+  },
+  "results": [
+    {
+      "Target": "anchorbase",
+      "Scenario": "gold",
+      "Ok": 27166,
+      "Failed": 0,
+      "Seconds": 15,
+      "Concurrency": 32,
+      "Rps": 1806.1,
+      "P50": 16.3,
+      "P95": 26.2,
+      "P99": 49.7,
+      "Max": 92.9,
+      "Error": null,
+      "Probe": false
+    }
+  ]
+}

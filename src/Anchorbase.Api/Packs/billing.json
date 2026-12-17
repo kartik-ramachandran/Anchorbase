@@ -1,0 +1,139 @@
+{
+  "name": "billing",
+  "title": "Billing and credit",
+  "description": "Customers, invoices, payments and the credit reviews behind each limit. Finance signs off on credit limits and write-offs; agents chase invoices, record payments and draft changes, but cannot raise a limit or write off a debt without a person approving it.",
+  "collections": [
+    {
+      "name": "customers",
+      "description": "A customer account.",
+      "fields": [
+        { "name": "name", "type": "string", "required": true },
+        { "name": "email", "type": "string" },
+        { "name": "country", "type": "string", "required": true },
+        { "name": "segment", "type": "string", "values": ["small_business", "mid_market", "enterprise"] },
+        { "name": "credit_limit", "type": "number", "description": "The most this customer may owe at once." },
+        { "name": "currency", "type": "string", "values": ["USD", "EUR", "GBP", "AUD", "NZD"] },
+        { "name": "status", "type": "string", "required": true, "values": ["active", "on_hold", "closed"] },
+        { "name": "account_manager", "type": "string" },
+        { "name": "employees", "type": "integer" },
+        { "name": "customer_since", "type": "date" }
+      ]
+    },
+    {
+      "name": "invoices",
+      "description": "An invoice sent to a customer.",
+      "fields": [
+        { "name": "customer_id", "type": "string", "required": true },
+        { "name": "number", "type": "string", "required": true },
+        { "name": "amount", "type": "number", "required": true },
+        { "name": "currency", "type": "string", "values": ["USD", "EUR", "GBP", "AUD", "NZD"] },
+        { "name": "issued_on", "type": "date", "required": true },
+        { "name": "due_on", "type": "date" },
+        { "name": "status", "type": "string", "required": true, "values": ["draft", "sent", "paid", "overdue", "written_off"] },
+        { "name": "reminders_sent", "type": "integer" },
+        { "name": "notes", "type": "string" }
+      ]
+    },
+    {
+      "name": "payments",
+      "description": "Money received against an invoice.",
+      "fields": [
+        { "name": "invoice_id", "type": "string", "required": true },
+        { "name": "amount", "type": "number", "required": true },
+        { "name": "paid_on", "type": "date", "required": true },
+        { "name": "method", "type": "string", "values": ["card", "bank_transfer", "direct_debit", "other"] },
+        { "name": "reference", "type": "string" }
+      ]
+    },
+    {
+      "name": "credit_reviews",
+      "description": "The evidence for a change to a customer's credit limit.",
+      "fields": [
+        { "name": "customer_id", "type": "string", "required": true },
+        { "name": "requested_limit", "type": "number", "required": true },
+        { "name": "reviewed_on", "type": "date", "required": true },
+        { "name": "risk_rating", "type": "string", "values": ["low", "medium", "high"] },
+        { "name": "source", "type": "string", "description": "Where the evidence came from: payment history, a credit bureau, trade references." },
+        { "name": "notes", "type": "string" }
+      ]
+    }
+  ],
+  "roles": [
+    {
+      "name": "billing-assistant",
+      "description": "Reads everything, records payments and credit reviews freely, and proposes changes to customers and invoices for finance to approve.",
+      "grants": [
+        { "collection": "*", "read": true, "write": false, "delete": false, "requireApproval": true },
+        { "collection": "payments", "read": true, "write": true, "delete": false, "requireApproval": false },
+        { "collection": "credit_reviews", "read": true, "write": true, "delete": false, "requireApproval": false },
+        { "collection": "customers", "read": true, "write": true, "delete": false, "requireApproval": true },
+        { "collection": "invoices", "read": true, "write": true, "delete": false, "requireApproval": true }
+      ]
+    },
+    {
+      "name": "analyst",
+      "description": "Read-only access to every collection, for reporting and cash-flow questions.",
+      "grants": [
+        { "collection": "*", "read": true, "write": false, "delete": false, "requireApproval": true }
+      ]
+    }
+  ],
+  "gold": [
+    {
+      "name": "invoices_by_month",
+      "description": "Invoices per month and status: how many, and what they are worth.",
+      "definition": {
+        "source": "invoices",
+        "groupBy": ["status", "currency"],
+        "bucket": { "field": "issued_on", "grain": "month" },
+        "measures": [
+          { "name": "invoices", "op": "count" },
+          { "name": "total_amount", "op": "sum", "field": "amount" },
+          { "name": "average_amount", "op": "avg", "field": "amount" },
+          { "name": "smallest_amount", "op": "min", "field": "amount" },
+          { "name": "largest_amount", "op": "max", "field": "amount" }
+        ]
+      }
+    },
+    {
+      "name": "customers_by_segment",
+      "description": "Customers per country, segment and status, with their credit limits.",
+      "definition": {
+        "source": "customers",
+        "groupBy": ["country", "segment", "status"],
+        "measures": [
+          { "name": "customers", "op": "count" },
+          { "name": "total_credit", "op": "sum", "field": "credit_limit" },
+          { "name": "average_credit", "op": "avg", "field": "credit_limit" },
+          { "name": "highest_credit", "op": "max", "field": "credit_limit" }
+        ]
+      }
+    },
+    {
+      "name": "payments_by_method",
+      "description": "Payments per method: how many, how much, and the first and latest.",
+      "definition": {
+        "source": "payments",
+        "groupBy": ["method"],
+        "measures": [
+          { "name": "payments", "op": "count" },
+          { "name": "total_paid", "op": "sum", "field": "amount" },
+          { "name": "first_paid", "op": "min", "field": "paid_on" },
+          { "name": "latest_paid", "op": "max", "field": "paid_on" }
+        ]
+      }
+    },
+    {
+      "name": "credit_reviews_by_risk",
+      "description": "Credit reviews per risk rating, with the typical limit asked for.",
+      "definition": {
+        "source": "credit_reviews",
+        "groupBy": ["risk_rating"],
+        "measures": [
+          { "name": "reviews", "op": "count" },
+          { "name": "average_requested", "op": "avg", "field": "requested_limit" }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,173 @@
+using System.Data.Common;
+using Microsoft.EntityFrameworkCore;
+
+namespace Anchorbase.Api.Data;
+
+/// <summary>
+/// Versioned schema migrations. Each database keeps a list of the migrations it has run (<c>__AnchorbaseMigrations</c>);
+/// on start, the ones it has not run yet are applied in order and recorded. On PostgreSQL the whole upgrade holds an
+/// advisory lock, so several servers starting at once against one database never run a migration twice.
+/// After the numbered steps, any table or index the model has and the database lacks is created, so new tables need
+/// no hand-written step; changes to existing tables (new columns, type changes) do.
+/// </summary>
+public static class SchemaUpgrader
+{
+    public sealed record Migration(int Version, string Name, Action<DbConnection, bool> Up);
+
+    /// <summary>The regional data plane (<see cref="AnchorDb"/>).</summary>
+    public static readonly Migration[] Regional =
+    [
+        new(1, "organisation on projects, index definitions, JSONB rows", (c, pg) =>
+        {
+            AddColumn(c, pg, "Projects", "OrganizationId", "text NULL", "TEXT NULL");
+            AddColumn(c, pg, "Collections", "IndexesJson", "text NULL", "TEXT NULL");
+            // Records' data became JSONB on PostgreSQL (for indexed filters). Convert older text columns in place.
+            if (pg && Scalar(c, """SELECT data_type FROM information_schema.columns WHERE table_name = 'Records' AND column_name = 'DataJson'""") is "text")
+                Execute(c, """ALTER TABLE "Records" ALTER COLUMN "DataJson" TYPE jsonb USING "DataJson"::jsonb;""");
+            // An earlier build indexed all record data with GIN; field indexes replace it.
+            if (pg) Execute(c, """DROP INDEX IF EXISTS "IX_Records_DataJson";""");
+        }),
+        new(2, "silver schemas, moves between regions, webhook leases", (c, pg) =>
+        {
+            AddColumn(c, pg, "Projects", "SilverSchema", "text NULL", "TEXT NULL");
+            AddColumn(c, pg, "Projects", "SilverRole", "text NULL", "TEXT NULL");
+            AddColumn(c, pg, "Projects", "SilverPasswordProtected", "text NULL", "TEXT NULL");
+            AddColumn(c, pg, "Projects", "MovedAt", "timestamp with time zone NULL", "TEXT NULL");
+            AddColumn(c, pg, "Webhooks", "LeaseOwner", "text NULL", "TEXT NULL");
+            AddColumn(c, pg, "Webhooks", "LeaseUntil", "timestamp with time zone NULL", "TEXT NULL");
+        }),
+        new(3, "tables keep their former names when renamed", (c, pg) =>
+            AddColumn(c, pg, "Collections", "FormerNames", "text NULL", "TEXT NULL")),
+        new(4, "rows and audit entries partitioned by project", (c, pg) =>
+        {
+            if (pg) Partitions.Migrate(c);
+        }),
+        new(5, "functions triggered by a topic", (c, pg) =>
+            AddColumn(c, pg, "Functions", "Topic", "text NULL", "TEXT NULL")),
+        new(6, "jobs: retries, missed runs, job time limits, concurrency", (c, pg) =>
+        {
+            AddColumn(c, pg, "Functions", "Retries", "integer NOT NULL DEFAULT 0", "INTEGER NOT NULL DEFAULT 0");
+            AddColumn(c, pg, "Functions", "MissedRuns", "text NOT NULL DEFAULT 'once'", "TEXT NOT NULL DEFAULT 'once'");
+            AddColumn(c, pg, "Functions", "JobTimeoutSeconds", "integer NOT NULL DEFAULT 300", "INTEGER NOT NULL DEFAULT 300");
+            AddColumn(c, pg, "Functions", "Concurrency", "integer NOT NULL DEFAULT 5", "INTEGER NOT NULL DEFAULT 5");
+        }),
+    ];
+
+    /// <summary>The global control plane (<see cref="ControlDb"/>). Its tables so far are all created from the model.</summary>
+    public static readonly Migration[] Control = [];
+
+    private const long LockId = 0x416e63686f72; // "Anchor"
+
+    public static IReadOnlyList<string> Upgrade(DbContext db, string scope, IReadOnlyList<Migration> steps)
+    {
+        db.Database.EnsureCreated();
+        var postgres = db.Database.IsNpgsql();
+
+        var script = db.Database.GenerateCreateScript()
+            .Replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", StringComparison.Ordinal)
+            .Replace("CREATE UNIQUE INDEX ", "CREATE UNIQUE INDEX IF NOT EXISTS ", StringComparison.Ordinal)
+            .Replace("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", StringComparison.Ordinal);
+
+        var applied = new List<string>();
+        var conn = db.Database.GetDbConnection();
+        var opened = conn.State != System.Data.ConnectionState.Open;
+        if (opened) conn.Open();
+        try
+        {
+            if (postgres) Execute(conn, $"SELECT pg_advisory_lock({LockId})");
+            try
+            {
+                Execute(conn, postgres
+                    ? """CREATE TABLE IF NOT EXISTS "__AnchorbaseMigrations" ("Scope" text NOT NULL, "Version" integer NOT NULL, "Name" text NOT NULL, "AppliedAt" timestamp with time zone NOT NULL, PRIMARY KEY ("Scope", "Version"));"""
+                    : """CREATE TABLE IF NOT EXISTS "__AnchorbaseMigrations" ("Scope" TEXT NOT NULL, "Version" INTEGER NOT NULL, "Name" TEXT NOT NULL, "AppliedAt" TEXT NOT NULL, PRIMARY KEY ("Scope", "Version"));""");
+
+                var done = new HashSet<int>();
+                using (var cmd = conn.CreateCommand())
+                {
+                    cmd.CommandText = """SELECT "Version" FROM "__AnchorbaseMigrations" WHERE "Scope" = @s""";
+                    var p = cmd.CreateParameter();
+                    p.ParameterName = "@s";
+                    p.Value = scope;
+                    cmd.Parameters.Add(p);
+                    using var r = cmd.ExecuteReader();
+                    while (r.Read()) done.Add(r.GetInt32(0));
+                }
+
+                // Columns first, so the indexes in the create script that use them can be created.
+                foreach (var step in steps.OrderBy(s => s.Version).Where(s => !done.Contains(s.Version)))
+                {
+                    step.Up(conn, postgres);
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = """INSERT INTO "__AnchorbaseMigrations" ("Scope", "Version", "Name", "AppliedAt") VALUES (@s, @v, @n, @a)""";
+                    foreach (var (name, value) in new (string, object)[] { ("@s", scope), ("@v", step.Version), ("@n", step.Name), ("@a", postgres ? DateTime.UtcNow : DateTime.UtcNow.ToString("O")) })
+                    {
+                        var p = cmd.CreateParameter();
+                        p.ParameterName = name;
+                        p.Value = value;
+                        cmd.Parameters.Add(p);
+                    }
+
+                    cmd.ExecuteNonQuery();
+                    applied.Add($"{scope} {step.Version}: {step.Name}");
+                }
+
+                Execute(conn, script);
+            }
+            finally
+            {
+                if (postgres) Execute(conn, $"SELECT pg_advisory_unlock({LockId})");
+            }
+        }
+        finally
+        {
+            if (opened) conn.Close();
+        }
+
+        return applied;
+    }
+
+    /// <summary>Adds a column if the table exists and lacks it. A table that does not exist yet is created whole later.</summary>
+    private static void AddColumn(DbConnection conn, bool postgres, string table, string column, string pgType, string sqliteType)
+    {
+        if (postgres)
+            Execute(conn, $"ALTER TABLE IF EXISTS \"{table}\" ADD COLUMN IF NOT EXISTS \"{column}\" {pgType};");
+        else if (TableExists(conn, table) && !SqliteHasColumn(conn, table, column))
+            Execute(conn, $"ALTER TABLE \"{table}\" ADD COLUMN \"{column}\" {sqliteType};");
+    }
+
+    internal static void Execute(DbConnection conn, string sql)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.CommandTimeout = 0; // Converting or indexing a large table can take minutes.
+        cmd.ExecuteNonQuery();
+    }
+
+    private static string? Scalar(DbConnection conn, string sql)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.CommandTimeout = 0;
+        return cmd.ExecuteScalar()?.ToString();
+    }
+
+    private static bool TableExists(DbConnection conn, string table)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '{table.Replace("'", "''")}'";
+        return Convert.ToInt64(cmd.ExecuteScalar()) > 0;
+    }
+
+    private static bool SqliteHasColumn(DbConnection conn, string table, string column)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"PRAGMA table_info(\"{table}\")";
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            if (string.Equals(r.GetString(1), column, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+
+        return false;
+    }
+}
