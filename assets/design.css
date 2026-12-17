@@ -1,0 +1,206 @@
+/* Anchorbase's look, shared by the website, the sign-in pages, the studio and the outbox. Loaded before each page's
+   own stylesheet. Deep forest and night greens, lime for what moves things forward, and wide type; light mode is the same in sage. */
+
+@font-face {
+  font-family: "Mona Sans"; font-style: normal; font-display: swap; font-weight: 200 900; font-stretch: 75% 125%;
+  src: url("../fonts/mona-sans-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Mona Sans"; font-style: normal; font-display: swap; font-weight: 200 900; font-stretch: 75% 125%;
+  src: url("../fonts/mona-sans-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "Geist Mono"; font-style: normal; font-display: swap; font-weight: 100 900;
+  src: url("../fonts/geist-mono-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Geist Mono"; font-style: normal; font-display: swap; font-weight: 100 900;
+  src: url("../fonts/geist-mono-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+:root, [data-theme="dark"] {
+  --bg: #07150f;
+  --panel: #0b1d15;
+  --panel-2: #10271d;
+  --hover: #163325;
+  --border: #dcf5e21a;
+  --border-strong: #dcf5e233;
+  --text: #eef8ef;
+  --muted: #a9c2b1;
+  --faint: #7e9886;
+  --input: #06110c;
+  /* Lime for what a person does and the way forward, ice blue for what an agent does. */
+  --accent: #d2ff4f;
+  --accent-hover: #e2ff8a;
+  --accent-text: #0c1f16;
+  --accent-soft: #d2ff4f1f;
+  --accent-line: #d2ff4f66;
+  --hot: linear-gradient(105deg, #b4f5cf, #d2ff4f 52%, #e6ff92);
+  --hot-glow: #d2ff4f45;
+  --on-hot-img: brightness(0) opacity(.82);
+  --info: #a9cdff;
+  --info-soft: #7fb2ff24;
+  --ok: #7af0b8;
+  --ok-soft: #3ddc9724;
+  --ok-text: #03241a;
+  --warn: #ffcb7a;
+  --warn-soft: #ffb54a24;
+  --danger: #ff7a5c;
+  --danger-soft: #ff6b4a24;
+  --glass: #0a1c14c4;
+  --glass-edge: #e3ffe82b;
+  --gloss: #dcffe412;
+  --veil: #07150f;
+  --silk: radial-gradient(120% 90% at 82% 8%, #2a7a54, #0f3324 40%, #0a2017 68%, #07150f);
+  --shadow: 0 30px 80px #000000a6, 0 4px 16px #00000066;
+  --focus-ring: #d2ff4f66;
+  color-scheme: dark;
+}
+
+[data-theme="light"] {
+  --bg: #f2f5ee;
+  --panel: #fbfdf9;
+  --panel-2: #e8f0e5;
+  --hover: #e0eadc;
+  --border: #0c1f161f;
+  --border-strong: #0c1f163d;
+  --text: #0c1f16;
+  --muted: #4f6056;
+  --faint: #66786d;
+  --input: #ffffff;
+  --accent: #1b5a41;
+  --accent-hover: #103b2a;
+  --accent-text: #f2ffd6;
+  --accent-soft: #1b5a4117;
+  --accent-line: #1b5a4159;
+  --hot: linear-gradient(105deg, #2a7a54, #1b5a41 50%, #0e3a29);
+  --hot-glow: #1b5a414d;
+  --on-hot-img: brightness(0) invert(1);
+  --info: #1c56a8;
+  --info-soft: #2f78d81a;
+  --ok: #08683f;
+  --ok-soft: #0f9d5f1f;
+  --ok-text: #ffffff;
+  --warn: #7d4b00;
+  --warn-soft: #f0a0302e;
+  --danger: #b3361a;
+  --danger-soft: #e2441a17;
+  --glass: #fbfdf9cc;
+  --glass-edge: #ffffffd9;
+  --gloss: #ffffffb3;
+  --veil: #f2f5ee;
+  --silk: radial-gradient(120% 90% at 80% 10%, #f6ffd9, #d9f1d9 45%, #bfe3c9);
+  --shadow: 0 30px 70px #0c1f162b, 0 4px 14px #0c1f1612;
+  --focus-ring: #1b5a4159;
+  color-scheme: light;
+}
+
+:root {
+  --sans: "Mona Sans", "Segoe UI", system-ui, sans-serif;
+  --mono: "Geist Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
+  --radius: 20px;
+  --ease: cubic-bezier(.2, .8, .2, 1);
+  font-family: var(--sans);
+  color: var(--text);
+  background: var(--bg);
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); -webkit-font-smoothing: antialiased; }
+button, input, textarea, select { font: inherit; color: inherit; }
+code, .mono, pre { font-family: var(--mono); font-feature-settings: "zero"; }
+h1, h2, h3 { margin: 0; text-wrap: balance; }
+[hidden] { display: none !important; }
+::selection { background: #d2ff4f; color: #0c1f16; }
+:is(a, button, summary, [tabindex="0"]):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+/* Wide display type, for headings only. */
+.display, .hero h1, .section h2, .auth-card h1, .signin-card h1 { font-stretch: 125%; font-weight: 720; letter-spacing: -.035em; line-height: 1; }
+
+/* ---------------------------------------------------------------- Buttons */
+.button, .btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px; white-space: nowrap;
+  border-radius: 999px; border: 1px solid var(--border-strong); background: var(--gloss); color: var(--text);
+  font-weight: 600; text-decoration: none; cursor: pointer;
+  transition: background-color .2s, border-color .2s, box-shadow .25s, transform .25s var(--ease), filter .2s;
+}
+.button { height: 42px; padding: 0 20px; font-size: 14.5px; }
+.button.big { height: 54px; padding: 0 28px; font-size: 16px; }
+.button.wide { width: 100%; height: 50px; }
+:is(.button, .btn):hover:not(:disabled) { text-decoration: none; background: var(--hover); border-color: var(--accent-line); }
+:is(.button, .btn):active:not(:disabled) { transform: scale(.97); }
+:is(.button, .btn):disabled { opacity: .5; cursor: default; }
+:is(.button, .btn).primary {
+  border-color: transparent; background: var(--hot) border-box; color: var(--accent-text);
+  box-shadow: inset 0 1px 0 #ffffff59, inset 0 -8px 16px #0c1f161f, 0 6px 24px -6px var(--hot-glow);
+}
+:is(.button, .btn).primary:hover:not(:disabled) { background: var(--hot) border-box; filter: brightness(1.07) saturate(1.05); box-shadow: inset 0 1px 0 #ffffff73, inset 0 -8px 16px #0c1f161f, 0 10px 38px -4px var(--hot-glow); }
+.btn.approve { border-color: transparent; background: var(--ok); color: var(--ok-text); box-shadow: inset 0 1px 0 #ffffff59, 0 6px 22px -8px var(--ok); }
+.btn.approve:hover:not(:disabled) { background: var(--ok); filter: brightness(1.06); border-color: transparent; }
+.btn.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); background: transparent; }
+.btn.danger:hover:not(:disabled) { background: var(--danger-soft); border-color: var(--danger); }
+
+.logo { display: inline-flex; align-items: center; gap: 10px; color: var(--text); font-weight: 720; font-stretch: 112%; font-size: 18px; letter-spacing: -.03em; text-decoration: none; }
+.logo img { width: 28px; height: 28px; }
+
+.theme-toggle {
+  display: inline-grid; place-items: center; width: 42px; height: 42px; flex: none; border-radius: 50%;
+  border: 1px solid var(--border-strong); background: var(--gloss); color: var(--text); cursor: pointer;
+}
+.theme-toggle:hover { border-color: var(--accent-line); background: var(--hover); }
+
+/* The silk: a canvas filled in by silk.js, over a still gradient for when there is no WebGL. */
+.silk { position: absolute; inset: 0; overflow: hidden; background: var(--silk); pointer-events: none; }
+.silk canvas { display: block; width: 100%; height: 100%; }
+
+/* Lacquer: a panel with a lit top edge, and a glow that follows the pointer (theme.js sets --x and --y). */
+.lacquer { position: relative; border: 1px solid var(--border); border-radius: var(--radius); background: linear-gradient(180deg, var(--gloss), transparent 55%), var(--panel); }
+.lacquer::before {
+  content: ""; position: absolute; inset: -1px; border-radius: inherit; padding: 1px; pointer-events: none; opacity: 0; transition: opacity .35s;
+  background: radial-gradient(260px circle at var(--x, 50%) var(--y, 0%), #e6ff92, #7af0b8 45%, transparent 75%);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor; mask-composite: exclude;
+}
+.lacquer:hover::before { opacity: 1; }
+
+/* Switching theme opens the new one outwards from the button (theme.js). */
+::view-transition-old(root), ::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
+
+/* ---------------------------------------------------------------- Octa, the mascot (mascot.js) */
+.octa { position: relative; display: inline-block; flex: none; -webkit-tap-highlight-color: transparent; user-select: none; }
+.octa > svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.octa[data-interactive] { cursor: pointer; }
+.octa[data-interactive]:active > svg { transform: scale(.97); }
+.octa-say {
+  position: absolute; z-index: 5; left: 50%; bottom: calc(100% - 4px); width: max-content; max-width: 230px;
+  padding: 10px 15px; border-radius: 18px; border: 1px solid var(--glass-edge); background: var(--glass);
+  backdrop-filter: blur(20px) saturate(1.5); -webkit-backdrop-filter: blur(20px) saturate(1.5); box-shadow: var(--shadow);
+  color: var(--text); font-size: 13.5px; font-weight: 640; line-height: 1.35; letter-spacing: -.005em; text-align: center; text-wrap: balance;
+  opacity: 0; pointer-events: none; transform: translate(-50%, 8px) scale(.9); transform-origin: 50% 100%;
+  transition: opacity .25s ease, transform .45s cubic-bezier(.2, 1.4, .3, 1);
+}
+.octa-say::after { content: ""; position: absolute; left: 50%; top: 100%; width: 12px; height: 12px; margin: -6px 0 0 -6px; transform: rotate(45deg); background: inherit; border: inherit; border-top: 0; border-left: 0; backdrop-filter: none; }
+.octa-say.show { opacity: 1; transform: translate(-50%, 0) scale(1); }
+.octa-say[data-at="left"] { left: auto; right: calc(100% - 6px); bottom: auto; top: 16%; transform: translate(8px, 0) scale(.9); transform-origin: 100% 50%; }
+.octa-say[data-at="left"]::after { left: 100%; top: 50%; margin: -6px 0 0 -6px; border: inherit; border-left: 0; border-bottom: 0; }
+.octa-say[data-at="left"].show { transform: translate(0, 0) scale(1); }
+.k-bubble { animation: k-rise linear forwards; opacity: 0; }
+@keyframes k-rise { 0% { opacity: 0; transform: translateY(0); } 15% { opacity: .7; } 100% { opacity: 0; transform: translateY(-170px); } }
+.k-spark { transform-box: fill-box; transform-origin: center; animation: k-spark 1s cubic-bezier(.2, .8, .2, 1) backwards; opacity: 0; }
+@keyframes k-spark {
+  0% { opacity: 0; transform: translate(var(--x), var(--y)) scale(0) rotate(0deg); }
+  35% { opacity: 1; transform: translate(var(--x), var(--y)) scale(var(--s)) rotate(45deg); }
+  100% { opacity: 0; transform: translate(var(--x), calc(var(--y) - 14px)) scale(0) rotate(90deg); }
+}
+.k-z { font: 700 15px/1 var(--sans, system-ui); transform-box: fill-box; transform-origin: center; animation: k-z 2.6s ease-out forwards; }
+@keyframes k-z { 0% { opacity: 0; transform: translate(0, 0) scale(.6); } 25% { opacity: .9; } 100% { opacity: 0; transform: translate(26px, -46px) scale(1.5); } }
+[data-theme="light"] .k-bubble { stroke: #5fae84; }
+[data-theme="light"] .k-z { fill: #1b5a41; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}
