@@ -47,6 +47,7 @@
       <a href="#architecture">Architecture</a>
       <a href="#teams">For your team</a>
       <a href="#screens">Screens</a>
+      <a href="gallery.html">Gallery</a>
       <a href="#compare">Compare</a>
       <a href="#start">Get started</a>
     </nav>
@@ -287,7 +288,7 @@
   <div class="wrap">
     <span class="eyebrow">The studio</span>
     <h2 class="rise">Where the people in charge work.</h2>
-    <p class="intro rise">A browser studio for everything above, in dark and light. These are from a demo project of 1,000 customers and about 3,200 invoices. Select one to see it full size.</p>
+    <p class="intro rise">A browser studio for everything above, in dark and light. These are from a demo project of 1,000 customers and about 3,200 invoices. Select one to see it full size, or <a href="gallery.html">see all 26 screens</a>.</p>
     <div class="shots">
       <figure class="shot wide rise"><button type="button"><img src="img/overview.webp" width="2160" height="1350" alt="Project overview: two agent changes waiting for approval, and tiles for tables, the audit log, storage and agent keys" loading="lazy"></button><figcaption><b>Project overview.</b> What is waiting for you, and the state of everything else.</figcaption></figure>
       <figure class="shot rise"><button type="button"><img src="img/approvals.webp" width="2160" height="1350" alt="Approvals: the billing agent asks to raise a credit limit from 5,000 to 50,000, with its reason" loading="lazy"></button><figcaption><b>Approvals.</b> Each change, from what to what, with the agent's reason.</figcaption></figure>
@@ -301,6 +302,7 @@
       <figure class="shot rise"><button type="button"><img src="img/approvals-light.webp" width="2160" height="1350" alt="Approvals in the light theme" loading="lazy"></button><figcaption><b>Light theme.</b> Every screen comes in both.</figcaption></figure>
       <figure class="shot rise"><button type="button"><img src="img/landing-light.webp" width="2160" height="1350" alt="The landing page in the light theme: Let agents build. Stay in control." loading="lazy"></button><figcaption><b>The landing page</b> your server shows before sign-in.</figcaption></figure>
     </div>
+    <div class="more rise"><a class="button big primary" href="gallery.html">See all 26 screens</a></div>
   </div>
 </section>
 
@@ -388,9 +390,13 @@ docker compose run --rm demo</code></pre>
 </footer>
 
 <dialog class="view" aria-label="Screenshot">
-  <form method="dialog"><button class="btn" type="submit" style="height:38px;padding:0 16px">Close</button></form>
-  <img src="" alt="">
-  <p></p>
+  <img alt="">
+  <div class="bar">
+    <p></p>
+    <button class="btn" type="button" data-prev aria-label="Previous screen">←</button>
+    <button class="btn" type="button" data-next aria-label="Next screen">→</button>
+    <form method="dialog"><button class="btn" type="submit">Close</button></form>
+  </div>
 </dialog>
 
 </body>

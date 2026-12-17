@@ -154,11 +154,13 @@ td.yes { color: var(--ok); }
 .shot figcaption b { color: var(--text); }
 .shot.wide { grid-column: 1 / -1; }
 @media (max-width: 760px) { .shots { grid-template-columns: 1fr; } }
-dialog.view { width: min(1500px, 96vw); max-height: 94vh; padding: 0; border: 1px solid var(--border-strong); border-radius: 20px; background: var(--panel); box-shadow: var(--shadow); }
+dialog.view { width: auto; max-width: 96vw; max-height: 96vh; padding: 0; border: 1px solid var(--border-strong); border-radius: 20px; background: var(--panel); box-shadow: var(--shadow); overflow: hidden; }
 dialog.view::backdrop { background: #000000b3; backdrop-filter: blur(4px); }
-dialog.view img { display: block; width: 100%; height: auto; }
-dialog.view p { margin: 0; padding: 14px 20px; color: var(--muted); }
-dialog.view form { position: absolute; top: 12px; right: 12px; }
+dialog.view img { display: block; width: auto; height: auto; max-width: 96vw; max-height: calc(96vh - 66px); margin: 0 auto; }
+dialog.view .bar { display: flex; align-items: center; gap: 8px; padding: 12px 14px 12px 20px; border-top: 1px solid var(--border); background: var(--panel); }
+dialog.view .bar p { margin: 0 auto 0 0; color: var(--muted); font-size: 14.5px; line-height: 1.4; }
+dialog.view .bar .btn { height: 38px; padding: 0 14px; flex: none; }
+dialog.view .bar form { margin: 0; }
 
 /* Limits */
 .limits { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
@@ -184,3 +186,19 @@ footer .end { margin-left: auto; display: flex; gap: 18px; flex-wrap: wrap; }
 .rise { opacity: 0; transform: translateY(18px); transition: opacity .7s var(--ease), transform .7s var(--ease); }
 .rise.in { opacity: 1; transform: none; }
 @media (prefers-reduced-motion: reduce) { .rise { opacity: 1; transform: none; transition: none; } }
+
+/* ---------------------------------------------------------------- The gallery page */
+.gal-hero { padding: 80px 0 30px; }
+.gal-hero h1 { font-size: clamp(42px, 6vw, 84px); }
+.gal-hero .intro { font-size: 18.5px; color: var(--muted); max-width: 760px; margin: 20px 0 34px; }
+.gal-demo { position: static; max-width: 900px; margin-bottom: 34px; }
+.gal-nav { position: sticky; top: 68px; z-index: 10; display: flex; flex-wrap: wrap; gap: 8px; padding: 12px 0; background: color-mix(in srgb, var(--bg) 85%, transparent); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
+.gal-nav a { text-decoration: none; color: var(--text); font-weight: 600; font-size: 14.5px; padding: 8px 15px; border-radius: 999px; border: 1px solid var(--border-strong); background: var(--gloss); }
+.gal-nav a:hover { border-color: var(--accent-line); background: var(--hover); }
+.gal-nav a span { font-family: var(--mono); font-size: 12px; color: var(--accent); margin-left: 4px; }
+.gal-group { padding: 56px 0 30px; border-top: 1px solid var(--border); scroll-margin-top: 130px; }
+.gal-head { display: flex; align-items: baseline; gap: 22px; flex-wrap: wrap; margin-bottom: 26px; }
+.gal-head h2 { font-size: clamp(28px, 3.4vw, 42px); font-stretch: 125%; font-weight: 720; letter-spacing: -.035em; }
+.gal-head p { margin: 0; font-size: 16.5px; }
+.more { margin-top: 30px; display: flex; justify-content: center; }
+dialog.view .count { font-family: var(--mono); font-size: 12.5px; color: var(--faint); margin-right: 8px; }

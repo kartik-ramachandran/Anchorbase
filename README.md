@@ -10,7 +10,7 @@ It's a backend on PostgreSQL (REST, GraphQL, MCP, Agent2Agent, realtime, Kafka-s
 
 > **Early preview.** Fine to try and to build on; not yet proven in production. Read [Before you rely on it](#before-you-rely-on-it).
 
-**[The overview site](https://kartik-ramachandran.github.io/Anchorbase/)** explains why Anchorbase exists, how it works, and what it means for the people who would run it.
+**[The overview site](https://kartik-ramachandran.github.io/Anchorbase/)** explains why Anchorbase exists, how it works, and what it means for the people who would run it. **[The gallery](https://kartik-ramachandran.github.io/Anchorbase/gallery.html)** has every screen of the studio.
 
 ## Contents
 
