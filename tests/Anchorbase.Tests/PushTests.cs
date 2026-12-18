@@ -46,12 +46,12 @@ public sealed class PushTests(TestHost host) : IClassFixture<TestHost>
         var p = await host.CreateProjectAsync("Bulk");
         (await p.Owner.PostAsJsonAsync($"/v1/projects/{p.Id}/collections", new
         {
-            name = "sales", fields = new object[] { new { name = "suburb", type = "string", required = true }, new { name = "price", type = "integer" }, new { name = "note", type = "string" } },
+            name = "sales", fields = new object[] { new { name = "region", type = "string", required = true }, new { name = "amount", type = "integer" }, new { name = "note", type = "string" } },
         })).EnsureSuccessStatusCode();
         var changes = Enumerable.Range(0, 300).Select(i => new
         {
             collection = "sales", operation = "create", id = $"s{i:D3}",
-            data = (object)(i % 2 == 0 ? new { suburb = "Ponsonby", price = 900_000 + i, note = $"row {i} é \"quoted\"" } : new { suburb = "Remuera", price = 1_000_000 + i, note = (string?)null }),
+            data = (object)(i % 2 == 0 ? new { region = "Northland", amount = 9_000 + i, note = $"row {i} é \"quoted\"" } : new { region = "Waikato", amount = 10_000 + i, note = (string?)null }),
         }).ToArray();
         var res = await (await p.Owner.PostAsJsonAsync($"/v1/projects/{p.Id}/sync/push", new { changes })).Json();
         Assert.All(res["results"]!.AsArray(), r => Assert.Equal("applied", r!["status"]!.GetValue<string>()));
@@ -60,17 +60,17 @@ public sealed class PushTests(TestHost host) : IClassFixture<TestHost>
         Assert.Equal(300, all.Count);
         var s2 = await (await p.Owner.GetAsync($"/v1/projects/{p.Id}/collections/sales/records/s002")).Json();
         Assert.Equal("row 2 é \"quoted\"", s2["data"]!["note"]!.GetValue<string>());
-        Assert.Equal(900_002, s2["data"]!["price"]!.GetValue<long>());
+        Assert.Equal(9_002, s2["data"]!["amount"]!.GetValue<long>());
 
         // The chain verifies, history reads, and the rows can be changed afterwards.
         Assert.True((await (await p.Owner.GetAsync($"/v1/projects/{p.Id}/audit/verify")).Json())["valid"]!.GetValue<bool>());
         Assert.Single((await (await p.Owner.GetAsync($"/v1/projects/{p.Id}/collections/sales/records/s150/history")).Json()).AsArray());
-        (await p.Owner.PatchAsJsonAsync($"/v1/projects/{p.Id}/collections/sales/records/s150", new { data = new { price = 1 } })).EnsureSuccessStatusCode();
+        (await p.Owner.PatchAsJsonAsync($"/v1/projects/{p.Id}/collections/sales/records/s150", new { data = new { amount = 1 } })).EnsureSuccessStatusCode();
         Assert.True((await (await p.Owner.GetAsync($"/v1/projects/{p.Id}/audit/verify")).Json())["valid"]!.GetValue<bool>());
 
         if (TestHost.OnPostgres)
         {
-            var sql = await (await p.Owner.PostAsJsonAsync($"/v1/projects/{p.Id}/silver/sql", new { query = "select count(*), sum(price) from sales" })).Json();
+            var sql = await (await p.Owner.PostAsJsonAsync($"/v1/projects/{p.Id}/silver/sql", new { query = "select count(*), sum(amount) from sales" })).Json();
             Assert.Equal(300, sql["rows"]![0]![0]!.GetValue<long>());
         }
     }

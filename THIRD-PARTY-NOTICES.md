@@ -39,3 +39,30 @@ Font License 1.1; the full text is next to each font.
   [mona-sans-OFL.txt](src/Anchorbase.Api/wwwroot/fonts/mona-sans-OFL.txt)
 - Geist Mono, copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font):
   [geist-mono-OFL.txt](src/Anchorbase.Api/wwwroot/fonts/geist-mono-OFL.txt)
+
+## sucrase (TypeScript for edge functions)
+
+`src/Anchorbase.Api/Functions/Vendor/sucrase.min.js` strips TypeScript types from edge functions. It is a single-file
+build (made with esbuild) of these packages:
+
+| Package | Version | License |
+|---|---|---|
+| sucrase | 3.35.1 | MIT |
+| lines-and-columns | 1.2.4 | MIT |
+| ts-interface-checker | 0.1.13 | Apache-2.0 |
+| @jridgewell/gen-mapping | 0.3.13 | MIT |
+| @jridgewell/resolve-uri | 3.1.3 | MIT |
+| @jridgewell/sourcemap-codec | 1.6.0 | MIT |
+| @jridgewell/trace-mapping | 0.3.31 | MIT |
+
+sucrase's license is in `src/Anchorbase.Api/Functions/Vendor/sucrase.LICENSE`. The MIT and Apache-2.0 licenses permit
+use in AGPL-3.0 software; the Apache-2.0 license text is at https://www.apache.org/licenses/LICENSE-2.0.
+
+To rebuild it:
+
+```sh
+npm install sucrase@3.35.1 esbuild
+echo 'import { transform } from "sucrase";
+globalThis.AnchorbaseTs = { transform: (code) => transform(code, { transforms: ["typescript"], disableESTransforms: true }).code };' > entry.js
+npx esbuild entry.js --bundle --format=iife --platform=neutral --main-fields=module,main --target=es2020 --minify --legal-comments=eof --outfile=sucrase.min.js
+```

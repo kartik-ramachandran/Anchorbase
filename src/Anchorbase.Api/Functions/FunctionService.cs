@@ -21,16 +21,19 @@ public sealed record FunctionDto(
     string? Schedule, string? TimeZone, string? ScheduleText, DateTime? NextRunAt, DateTime? LastRunAt, string? LastStatus,
     DateTime CreatedAt, DateTime UpdatedAt, string UpdatedBy, string? Topic, int Retries, string MissedRuns, int JobTimeoutSeconds, int Concurrency)
 {
+    public string Language { get; init; } = "javascript";
+
     public static FunctionDto From(FunctionDef f) => new(
         f.Name, f.Description, f.Code, f.Enabled, f.Public, f.Approval, f.TimeoutSeconds, f.Schedule, f.TimeZone,
         f.Schedule is null ? null : FunctionService.Describe(f.Schedule), f.NextRunAt, f.LastRunAt, f.LastStatus, f.CreatedAt, f.UpdatedAt, f.UpdatedBy, f.Topic,
-        f.Retries, f.MissedRuns, f.JobTimeoutSeconds, f.Concurrency);
+        f.Retries, f.MissedRuns, f.JobTimeoutSeconds, f.Concurrency) { Language = f.Language };
 }
 
 /// <summary>A function's settings. Topic: "" to stop running on a topic. MissedRuns: once, each or skip.</summary>
 public sealed record FunctionBody(
     string? Name, string? Description, string? Code, bool? Enabled, bool? Public, bool? Approval, int? TimeoutSeconds,
-    string? Schedule, string? TimeZone, string? Topic = null, int? Retries = null, string? MissedRuns = null, int? JobTimeoutSeconds = null, int? Concurrency = null);
+    string? Schedule, string? TimeZone, string? Topic = null, int? Retries = null, string? MissedRuns = null, int? JobTimeoutSeconds = null, int? Concurrency = null,
+    string? Language = null);
 
 public sealed record FunctionRunDto(string Id, string Function, string Trigger, DateTime StartedAt, int Ms, string Status, int? StatusCode, string? Logs, string? Error);
 
@@ -117,11 +120,22 @@ public sealed partial class FunctionService(
     private void Apply(FunctionDef f, FunctionBody body)
     {
         if (body.Description is not null) f.Description = body.Description.Trim() is { Length: > 0 } d ? d : null;
+        if (body.Language is { } language)
+        {
+            language = language.Trim().ToLowerInvariant() switch { "ts" => "typescript", "js" => "javascript", var l => l };
+            if (!TypeScript.Languages.Contains(language)) throw new ApiError(422, "invalid", "language is javascript or typescript.");
+            f.Language = language;
+        }
+
         if (body.Code is not null)
         {
             if (body.Code.Length > MaxCode) throw new ApiError(413, "too_large", "A function is at most 256 KB of code.");
             f.Code = body.Code;
         }
+
+        // TypeScript is compiled when saved, so a syntax error is refused now, not at the first run.
+        if (body.Code is not null || body.Language is not null)
+            f.Compiled = f.Language == "typescript" ? TypeScript.Compile(f.Code) : null;
 
         if (body.Enabled is { } enabled) f.Enabled = enabled;
         if (body.Public is { } pub) f.Public = pub;
@@ -328,12 +342,15 @@ public sealed partial class FunctionService(
     }
 
     /// <summary>A run from the studio, with a request the admin made up.</summary>
-    public async Task<(FunctionResult Result, string RunId)> TestAsync(Principal owner, string projectId, string name, FunctionRequest request, string? code, CancellationToken ct)
+    public async Task<(FunctionResult Result, string RunId)> TestAsync(Principal owner, string projectId, string name, FunctionRequest request, string? code, CancellationToken ct, string? language = null)
     {
         RequireOwner(owner);
         var f = await db.Functions.AsNoTracking().SingleOrDefaultAsync(x => x.ProjectId == projectId && x.Name == name, ct)
                 ?? throw new ApiError(404, "not_found", $"No function '{name}'.");
-        if (code is not null) f.Code = code; // Try a draft before saving it.
+        // Try a draft (its code, its language) before saving it.
+        if (language is "javascript" or "typescript") f.Language = language;
+        if (code is not null) f.Code = code;
+        if (code is not null || language is not null) f.Compiled = f.Language == "typescript" ? TypeScript.Compile(f.Code) : null;
         var result = await RunAsync(f, owner, request with { Trigger = "studio" }, ct);
         var last = await db.FunctionRuns.AsNoTracking().Where(r => r.ProjectId == projectId && r.Function == name).OrderByDescending(r => r.StartedAt).Select(r => r.Id).FirstAsync(ct);
         return (result, last);
@@ -416,7 +433,7 @@ public sealed partial class FunctionService(
         {
             // The engine and its calls run on a thread of their own: they block while waiting, and must not hold up others.
             result = await Task.Factory.StartNew(
-                () => FunctionRuntime.Run(f.Code, request, context, secrets, timeoutSeconds, (op, args, token) => Host(f, me, op, args, token), ct),
+                () => FunctionRuntime.Run(f.RunnableCode, request, context, secrets, timeoutSeconds, (op, args, token) => Host(f, me, op, args, token), ct),
                 ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         }
         finally
@@ -439,6 +456,8 @@ public sealed partial class FunctionService(
         {
             var now = Clock.Now();
             var id = Ids.New("run");
+            Infrastructure.Telemetry.FunctionRuns.Add(1, new KeyValuePair<string, object?>("trigger", trigger), new KeyValuePair<string, object?>("status", result.Status));
+            Infrastructure.Telemetry.FunctionDuration.Record(result.Ms, new KeyValuePair<string, object?>("trigger", trigger));
             db.FunctionRuns.Add(new FunctionRun
             {
                 Id = id, ProjectId = f.ProjectId, Function = f.Name, Trigger = trigger, StartedAt = now.AddMilliseconds(-result.Ms),

@@ -23,7 +23,10 @@ public sealed record Grant(
     bool Read = true,
     bool Write = false,
     bool Delete = false,
-    bool RequireApproval = true);
+    bool RequireApproval = true,
+    IReadOnlyList<string>? Fields = null,
+    IReadOnlyList<string>? Masked = null,
+    string? Rows = null);
 
 /// <summary>Who made a change, as written to the audit log.</summary>
 public sealed record Actor(string Id, string Name, string Kind);
@@ -49,8 +52,11 @@ public static class ProjectRoles
 
 public sealed class Principal(
     string keyId, string name, PrincipalKind kind, string? projectId, IReadOnlyList<Grant> grants,
-    string? projectRole = null, bool canApprove = false, Auth.AppUserContext? app = null)
+    string? projectRole = null, bool canApprove = false, Auth.AppUserContext? app = null, bool strongAuth = false)
 {
+    /// <summary>A person signed in with a second factor (an authenticator) or through their organisation's single sign-on.</summary>
+    public bool StrongAuth { get; } = strongAuth;
+
     /// <summary>For an app user: who they are and the row rules they are held to.</summary>
     public Auth.AppUserContext? App { get; } = app;
 
@@ -159,10 +165,36 @@ public sealed class KeyAuthMiddleware(RequestDelegate next)
                 return;
             }
 
+            if (principal is null && token.StartsWith(Mcp.McpOAuth.AccessPrefix, StringComparison.Ordinal))
+            {
+                // An MCP client signed in with OAuth: it acts as the agent key made for it, if that key still works.
+                try
+                {
+                    principal = Mcp.McpOAuth.ReadAccess(http, token) is { } granted
+                        ? await ResolveKeyIdAsync(granted.KeyId, granted.ProjectId, db, http.RequestAborted)
+                        : null;
+                }
+                catch (ApiError e)
+                {
+                    await Infrastructure.ErrorResponse.WriteAsync(http, e);
+                    return;
+                }
+
+                if (principal is null)
+                {
+                    http.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                    http.Response.Headers.WWWAuthenticate = Mcp.McpOAuth.Challenge(http) + ", error=\"invalid_token\"";
+                    await http.Response.WriteAsJsonAsync(new { error = "invalid_token", message = "The access token has expired or its connection was revoked." });
+                    return;
+                }
+            }
+
             principal ??= await ResolveAsync(token, db, options.Value, cache, http.RequestAborted);
             if (principal is not null)
             {
                 http.Items[ItemKey] = principal;
+                if (principal.Kind is PrincipalKind.Owner or PrincipalKind.Agent && principal.ProjectId is { } used)
+                    http.RequestServices.GetService<Services.ReadLog>()?.Touch(used, principal.KeyId);
             }
             else if (http.RequestServices.GetService<Regions.ControlPlane>() is { } directory
                      && await directory.RegionOfKeyAsync(Keys.Hash(token), http.RequestAborted) is { } region
@@ -198,6 +230,7 @@ public sealed class KeyAuthMiddleware(RequestDelegate next)
             && http.Items[ItemKey] is not Principal { ProjectId: not null })
         {
             http.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            http.Response.Headers.WWWAuthenticate = Mcp.McpOAuth.Challenge(http); // How an MCP client finds out how to sign in.
             await http.Response.WriteAsJsonAsync(new
             {
                 error = "unauthorized",
@@ -222,6 +255,16 @@ public sealed class KeyAuthMiddleware(RequestDelegate next)
 
     public static string CacheKey(string keyHash) => $"apikey:{keyHash}";
 
+    /// <summary>The principal for a key known by its id (an OAuth grant's key), with the same checks as a secret.</summary>
+    internal static async Task<Principal?> ResolveKeyIdAsync(string keyId, string projectId, AnchorDb db, CancellationToken ct)
+    {
+        var key = await db.ApiKeys.AsNoTracking().SingleOrDefaultAsync(k => k.Id == keyId && k.ProjectId == projectId && k.RevokedAt == null, ct);
+        if (key is null || key.ExpiresAt is { } expires && expires <= Clock.Now()) return null;
+        if (key.PausedAt is not null)
+            throw new ApiError(403, "key_paused", key.PausedReason ?? "This key is paused. A person can resume it under Access in the studio.");
+        return new Principal(key.Id, key.Name, key.Kind == "owner" ? PrincipalKind.Owner : PrincipalKind.Agent, key.ProjectId, Json.Read<List<Grant>>(key.GrantsJson));
+    }
+
     internal static async Task<Principal?> ResolveAsync(
         string token, AnchorDb db, AnchorOptions options, Microsoft.Extensions.Caching.Memory.IMemoryCache cache, CancellationToken ct)
     {
@@ -240,6 +283,10 @@ public sealed class KeyAuthMiddleware(RequestDelegate next)
         }
 
         if (key is null) return null;
+        // An expired key is as good as revoked. A paused one says so, so whoever runs the agent knows why.
+        if (key.ExpiresAt is { } expires && expires <= Clock.Now()) return null;
+        if (key.PausedAt is not null)
+            throw new ApiError(403, "key_paused", key.PausedReason ?? "This key is paused. A person can resume it under Access in the studio.");
 
         var kind = key.Kind == "owner" ? PrincipalKind.Owner : PrincipalKind.Agent;
         return new Principal(key.Id, key.Name, kind, key.ProjectId, Json.Read<List<Grant>>(key.GrantsJson));
@@ -280,6 +327,18 @@ public static class Access
 
         if (ownerOnly && !principal.IsOwner)
             throw new ApiError(403, "forbidden", "This needs an owner key.");
+
+        // The kill switch: while a project's agents are paused, every agent key is refused (checked every few seconds).
+        if (principal.IsAgent && !principal.KeyId.StartsWith("octa:", StringComparison.Ordinal))
+        {
+            var cache = http.RequestServices.GetRequiredService<Microsoft.Extensions.Caching.Memory.IMemoryCache>();
+            var paused = await Microsoft.Extensions.Caching.Memory.CacheExtensions.GetOrCreateAsync(cache, $"agents-paused:{projectId}", async e =>
+            {
+                e.AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(5);
+                return (await Services.Governance.LoadAsync(db, projectId, http.RequestAborted)).AgentsPausedAt is not null;
+            });
+            if (paused) throw new ApiError(423, "agents_paused", "Every agent in this project is paused. A person can resume them in the studio.");
+        }
 
         return new ProjectAccess(project, principal);
     }

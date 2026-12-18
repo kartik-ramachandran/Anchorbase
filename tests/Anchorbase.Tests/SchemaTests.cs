@@ -282,7 +282,8 @@ public sealed class SchemaTests(TestHost host) : IClassFixture<TestHost>
 
         Assert.Equal(HttpStatusCode.UnprocessableEntity, (await p.Owner.DeleteAsync($"/v1/projects/{p.Id}?confirm=Shop")).StatusCode);
         Assert.Equal(HttpStatusCode.NoContent, (await p.Owner.DeleteAsync($"/v1/projects/{p.Id}?confirm=Shop%20NZ")).StatusCode);
-        Assert.Equal(HttpStatusCode.Unauthorized, (await p.Owner.GetAsync($"/v1/projects/{p.Id}")).StatusCode); // Its keys went with it.
+        var gone = await p.Owner.GetAsync($"/v1/projects/{p.Id}");
+        Assert.True(gone.StatusCode == HttpStatusCode.Unauthorized, $"{(int)gone.StatusCode}: {(await gone.Content.ReadAsStringAsync())[..Math.Min(3000, (int)(gone.Content.Headers.ContentLength ?? 3000))]}"); // Its keys went with it.
         host.WithDb(p.Id, db =>
         {
             Assert.False(db.Projects.Any(x => x.Id == p.Id));

@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anchorbase"
+version = "0.1.0"
+description = "Client for Anchorbase: rows with approvals, sign-in, storage, functions, jobs, streams and realtime."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "AGPL-3.0-only" }
+authors = [{ name = "Anchorbase contributors" }]
+dependencies = ["httpx>=0.24"]
+keywords = ["anchorbase", "backend", "database", "agents", "approvals"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: GNU Affero General Public License v3",
+  "Operating System :: OS Independent",
+]
+
+[project.urls]
+Homepage = "https://github.com/kartik-ramachandran/Anchorbase"
+Repository = "https://github.com/kartik-ramachandran/Anchorbase"
+Source = "https://github.com/kartik-ramachandran/Anchorbase/tree/main/sdk/python"
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

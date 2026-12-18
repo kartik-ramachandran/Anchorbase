@@ -49,6 +49,13 @@ public sealed class ProjectBundle
     public List<StreamGroup> Groups { get; set; } = [];
     public List<StreamCursor> Cursors { get; set; } = [];
 
+    /// <summary>Governance settings, comments on proposals, signed anchors, SIEM sinks, and the project's branches.</summary>
+    public List<ProjectGovernance> Governance { get; set; } = [];
+    public List<ProposalComment> Comments { get; set; } = [];
+    public List<AuditAnchor> Anchors { get; set; } = [];
+    public List<AuditSink> Sinks { get; set; } = [];
+    public List<ProjectBranch> Branches { get; set; } = [];
+
     public string From { get; set; } = "";
 }
 
@@ -62,7 +69,7 @@ public sealed record MoveResult(string ProjectId, string From, string To, long E
 /// </summary>
 public sealed class RegionMover(
     AnchorDb db, ProjectWriter writer, RegionClient regions, ControlPlane directory, IBlobStore blobs, Silver.SilverService silver, ProjectDatabases databases,
-    Lake.LakeService lake, IOptions<AnchorOptions> options, Microsoft.Extensions.Caching.Memory.IMemoryCache cache, ILogger<RegionMover> log)
+    Lake.LakeService lake, IOptions<AnchorOptions> options, Microsoft.Extensions.Caching.Memory.IMemoryCache cache, ILogger<RegionMover> log, Services.QuotaService? quotas = null)
 {
     public async Task<MoveResult> MoveAsync(Principal owner, string projectId, string toRegion, CancellationToken ct)
     {
@@ -72,6 +79,8 @@ public sealed class RegionMover(
         if (string.Equals(toRegion, here, StringComparison.OrdinalIgnoreCase)) throw new ApiError(422, "invalid", $"The project is already in {here}.");
         if (options.Value.EndpointFor(toRegion) is null) throw new ApiError(422, "unknown_region", $"No region '{toRegion}'.");
         if (!regions.Enabled) throw new ApiError(501, "regions_off", "This deployment has no inter-region key, so it cannot move projects.");
+        if (quotas is not null && await quotas.OrganizationOfAsync(projectId, ct) is { } org && Services.QuotaService.RegionProblem(org, toRegion) is { } locked)
+            throw new ApiError(403, "region_not_allowed", locked);
 
         Project? before = null;
         List<string> blobNames = [];
@@ -87,6 +96,7 @@ public sealed class RegionMover(
                 ProjectId = p.Id, Seq = p.LastSeq + 1, At = Clock.Now(), ActorId = owner.Actor.Id, ActorName = owner.Actor.Name,
                 ActorKind = owner.Actor.Kind, Action = "project.moved_out", Detail = $"from {here} to {toRegion}",
                 PrevHash = string.IsNullOrEmpty(p.LastAuditHash) ? AuditChain.Genesis : p.LastAuditHash,
+                Format = AuditChain.CurrentFormat,
             };
             moving.Hash = AuditChain.Hash(moving);
 
@@ -162,6 +172,12 @@ public sealed class RegionMover(
 
         log.LogWarning("Project {Project} ({Name}) deleted by {Actor}", projectId, project!.Name, owner.Actor.Name);
         await directory.ForgetProjectAsync(projectId, ct);
+        // Its own log goes with it; the organisation's log keeps the fact.
+        if (project.OrganizationId is { } orgId)
+        {
+            Services.OrgAudit.Add(directory.Db, orgId, owner.Actor.Id, owner.Actor.Name, "project.deleted", projectId, project.Name);
+            await directory.Db.SaveChangesAsync(ct);
+        }
         if (cache is Microsoft.Extensions.Caching.Memory.MemoryCache mc) mc.Clear();
         try
         {
@@ -188,7 +204,7 @@ public sealed class RegionMover(
         }
     }
 
-    private async Task<ProjectBundle> BundleAsync(AnchorDb ctx, Project p, CancellationToken ct)
+    internal async Task<ProjectBundle> BundleAsync(AnchorDb ctx, Project p, CancellationToken ct)
     {
         var id = p.Id;
         var bundle = new ProjectBundle
@@ -219,6 +235,11 @@ public sealed class RegionMover(
             Messages = await ctx.StreamMessages.AsNoTracking().Where(x => x.ProjectId == id).OrderBy(x => x.Topic).ThenBy(x => x.Partition).ThenBy(x => x.Offset).ToListAsync(ct),
             Groups = await ctx.StreamGroups.AsNoTracking().Where(x => x.ProjectId == id).ToListAsync(ct),
             Cursors = await ctx.StreamCursors.AsNoTracking().Where(x => x.ProjectId == id).ToListAsync(ct),
+            Governance = await ctx.Governance.AsNoTracking().Where(x => x.ProjectId == id).ToListAsync(ct),
+            Comments = await ctx.ProposalComments.AsNoTracking().Where(x => x.ProjectId == id).ToListAsync(ct),
+            Anchors = await ctx.AuditAnchors.AsNoTracking().Where(x => x.ProjectId == id).ToListAsync(ct),
+            Sinks = await ctx.AuditSinks.AsNoTracking().Where(x => x.OwnerId == id).ToListAsync(ct),
+            Branches = await ctx.Branches.AsNoTracking().Where(x => x.ParentId == id).ToListAsync(ct),
         };
         foreach (var f in bundle.Files)
         {
@@ -263,12 +284,20 @@ public sealed class RegionMover(
         await ctx.StreamCursors.Where(x => x.ProjectId == id).ExecuteDeleteAsync(ct);
         await ctx.StreamMembers.Where(x => x.ProjectId == id).ExecuteDeleteAsync(ct);
         await ctx.StreamGroups.Where(x => x.ProjectId == id).ExecuteDeleteAsync(ct);
+        await ctx.Governance.Where(x => x.ProjectId == id).ExecuteDeleteAsync(ct);
+        await ctx.ProposalComments.Where(x => x.ProjectId == id).ExecuteDeleteAsync(ct);
+        await ctx.AuditAnchors.Where(x => x.ProjectId == id).ExecuteDeleteAsync(ct);
+        await ctx.AuditSinks.Where(x => x.OwnerId == id).ExecuteDeleteAsync(ct);
+        await ctx.Branches.Where(x => x.ParentId == id).ExecuteDeleteAsync(ct);
+        await ctx.AccessLog.Where(x => x.ProjectId == id).ExecuteDeleteAsync(ct);
+        await ctx.Idempotency.Where(x => x.ProjectId == id).ExecuteDeleteAsync(ct);
     }
 
     /// <summary>
     /// Takes in a project moving here. Refuses it unless its audit chain is whole and ends where the sender says.
     /// </summary>
-    public async Task<(long Entries, string Head)> ReceiveAsync(ProjectBundle bundle, CancellationToken ct)
+    /// <summary>Takes in a project from a bundle (a move here, or a backup being restored), after checking its chain.</summary>
+    public async Task<(long Entries, string Head)> ReceiveAsync(ProjectBundle bundle, CancellationToken ct, string action = "project.moved_in", string? detail = null)
     {
         var here = options.Value.Region;
         var p = bundle.Project;
@@ -346,13 +375,19 @@ public sealed class RegionMover(
         }
 
         db.StreamCursors.AddRange(bundle.Cursors);
+        db.Governance.AddRange(bundle.Governance);
+        db.ProposalComments.AddRange(bundle.Comments);
+        db.AuditAnchors.AddRange(bundle.Anchors);
+        foreach (var s in bundle.Sinks) s.LeaseUntil = null;
+        db.AuditSinks.AddRange(bundle.Sinks);
+        db.Branches.AddRange(bundle.Branches);
         await db.SaveChangesAsync(ct);
         db.ChangeTracker.Clear();
 
         // The chain carries on here.
         await writer.WriteAsync(p.Id, scope =>
         {
-            scope.Audit(new Actor("region:" + bundle.From, bundle.From, "system"), "project.moved_in", detail: $"from {bundle.From} to {here}, chain checked");
+            scope.Audit(new Actor("region:" + bundle.From, bundle.From, "system"), action, detail: detail ?? $"from {bundle.From} to {here}, chain checked");
             return Task.FromResult(true);
         }, ct);
 

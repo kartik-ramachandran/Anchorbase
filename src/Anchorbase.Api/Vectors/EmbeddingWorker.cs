@@ -32,7 +32,7 @@ public sealed class EmbeddingWorker(IServiceScopeFactory scopes, ProjectDatabase
             var busy = false;
             try
             {
-                busy = await RunOnceAsync(stoppingToken) > 0;
+                busy = await RunOnceAsync(stoppingToken, _sweep.Next(forceFull: busy)) > 0;
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
@@ -52,15 +52,20 @@ public sealed class EmbeddingWorker(IServiceScopeFactory scopes, ProjectDatabase
     }
 
     /// <summary>One pass over every embedded field in this region. Returns how many vectors it wrote.</summary>
-    public async Task<int> RunOnceAsync(CancellationToken ct)
+    private readonly Sweep _sweep = new(Sweep.Default);
+
+    public async Task<int> RunOnceAsync(CancellationToken ct, DateTime? changedSince = null)
     {
-        // Each project's database in turn: which projects have fields to embed, then each in a scope of its own.
+        // Each project's database in turn (or those changed since): which projects have fields to embed, then each in a scope of its own.
         var region = options.Value.Region;
         var projects = new List<string>();
-        await databases.ForEachAsync(async db => projects.AddRange(await (from c in db.Collections.AsNoTracking()
+        Func<Func<AnchorDb, Task>, Task> each = changedSince is { } since
+            ? work => databases.ForEachChangedAsync(notifier, since, work, ct)
+            : work => databases.ForEachAsync(work, ct);
+        await each(async db => projects.AddRange(await (from c in db.Collections.AsNoTracking()
                                                                           join p in db.Projects.AsNoTracking() on c.ProjectId equals p.Id
                                                                           where p.MovedAt == null && p.Region == region && c.FieldsJson.Contains("\"embedFrom\"")
-                                                                          select c.ProjectId).Distinct().ToListAsync(ct)), ct);
+                                                                          select c.ProjectId).Distinct().ToListAsync(ct)));
         var total = 0;
         foreach (var projectId in projects.Distinct())
         {

@@ -135,8 +135,13 @@ public static class AppAuthApi
             return Results.Ok(new { config, callbackUrl = AppAuthService.CallbackUrl(BaseUrl(http), projectId), endpoint = $"{BaseUrl(http)}/v1/projects/{projectId}" });
         });
 
-        p.MapPut("/auth-config", async (string projectId, AppAuthConfigBody body, HttpContext http, AppAuthService svc, CancellationToken ct) =>
-            Results.Ok(await svc.UpdateConfigAsync(await Me(http, projectId), projectId, body, ct)));
+        p.MapPut("/auth-config", async (string projectId, AppAuthConfigBody body, HttpContext http, AppAuthService svc,
+            Microsoft.Extensions.Caching.Memory.IMemoryCache cache, CancellationToken ct) =>
+        {
+            var saved = await svc.UpdateConfigAsync(await Me(http, projectId), projectId, body, ct);
+            Security.Cors.Forget(cache, projectId);
+            return Results.Ok(saved);
+        });
 
         p.MapPost("/auth-config/rotate", async (string projectId, RotateBody body, HttpContext http, AppAuthService svc, CancellationToken ct) =>
             Results.Ok(await svc.RotateAsync(await Me(http, projectId), projectId, body.What ?? "", ct)));
@@ -152,6 +157,10 @@ public static class AppAuthApi
 
         p.MapPatch("/app-users/{id}", async (string projectId, string id, ChangeUserBody body, HttpContext http, AppAuthService svc, CancellationToken ct) =>
             Results.Ok(await svc.ChangeUserAsync(await Me(http, projectId), projectId, id, body.Disabled, body.Confirm, body.ResetMfa, ct)));
+
+        // What the project says about a user (team, plan, role): {claims.name} in policies. Never set by the user.
+        p.MapPut("/app-users/{id}/claims", async (string projectId, string id, System.Text.Json.Nodes.JsonObject claims, HttpContext http, AppAuthService svc, CancellationToken ct) =>
+            Results.Ok(await svc.SetClaimsAsync(await Me(http, projectId), projectId, id, claims, ct)));
 
         p.MapDelete("/app-users/{id}", async (string projectId, string id, HttpContext http, AppAuthService svc, CancellationToken ct) =>
         {

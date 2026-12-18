@@ -19,7 +19,7 @@ public sealed record RowProblem(string Collection, string Id, string Problem);
 public sealed record RowCheck(bool Valid, long Checked, IReadOnlyList<RowProblem> Problems, bool More);
 
 /// <summary>The audit chain, then every row against it. Rows is null when the chain itself is broken, as there is nothing to compare with.</summary>
-public sealed record IntegrityResult(bool Valid, long Entries, string Head, long? BrokenAtSeq, string? Problem, RowCheck? Rows);
+public sealed record IntegrityResult(bool Valid, long Entries, string Head, long? BrokenAtSeq, string? Problem, RowCheck? Rows, int Erased = 0, int ErasedUnchecked = 0);
 
 /// <summary>
 /// Checks that a project is what its audit log says it is. First the log against itself (each entry's hash covers the
@@ -63,6 +63,28 @@ public sealed class IntegrityService(AnchorDb db)
         public readonly List<FieldEvent> Events = [];
     }
 
+    /// <summary>
+    /// The quick check: only the entries written since a checked point (sequence number and the hash it had then). The
+    /// point itself must still carry that hash; every entry after it must link and hash. Rows are not looked at.
+    /// </summary>
+    public async Task<IntegrityResult> CheckSinceAsync(string projectId, long fromSeq, string fromHash, CancellationToken ct)
+    {
+        await using var tx = await SnapshotAsync(ct);
+        var project = await db.Projects.AsNoTracking().SingleAsync(p => p.Id == projectId, ct);
+        if (fromSeq > 0)
+        {
+            var at = await db.AuditEntries.AsNoTracking().Where(e => e.ProjectId == projectId && e.Seq == fromSeq).Select(e => e.Hash).FirstOrDefaultAsync(ct);
+            if (at != fromHash)
+                return new(false, fromSeq, fromHash, fromSeq, at is null ? $"Entry {fromSeq}, checked before, is gone." : $"Entry {fromSeq} has changed since it was last checked.", null);
+        }
+
+        var walker = new AuditChain.Walker(fromSeq, fromSeq > 0 ? fromHash : null);
+        await foreach (var e in db.AuditEntries.AsNoTracking().Where(e => e.ProjectId == projectId && e.Seq > fromSeq).OrderBy(e => e.Seq).AsAsyncEnumerable().WithCancellation(ct))
+            if (!walker.Add(e)) break;
+        var chain = walker.Finish(project);
+        return new(chain.Valid, chain.Entries, chain.Head, chain.BrokenAtSeq, chain.Problem, null, chain.Erased, chain.ErasedUnchecked);
+    }
+
     public async Task<IntegrityResult> CheckAsync(string projectId, CancellationToken ct)
     {
         // One snapshot, so writes arriving during the check are not mistaken for tampering.
@@ -78,10 +100,10 @@ public sealed class IntegrityService(AnchorDb db)
         }
 
         var chain = walker.Finish(project);
-        if (!chain.Valid) return new(false, chain.Entries, chain.Head, chain.BrokenAtSeq, chain.Problem, null);
+        if (!chain.Valid) return new(false, chain.Entries, chain.Head, chain.BrokenAtSeq, chain.Problem, null, chain.Erased, chain.ErasedUnchecked);
 
         var rows = await CheckRowsAsync(projectId, tables, ct);
-        return new(rows.Valid, chain.Entries, chain.Head, null, rows.Valid ? null : Summary(rows), rows);
+        return new(rows.Valid, chain.Entries, chain.Head, null, rows.Valid ? null : Summary(rows), rows, chain.Erased, chain.ErasedUnchecked);
     }
 
     private static string Summary(RowCheck rows)
@@ -97,7 +119,18 @@ public sealed class IntegrityService(AnchorDb db)
         await db.Database.OpenConnectionAsync(ct);
         var tx = ((SqliteConnection)db.Database.GetDbConnection()).BeginTransaction(deferred: true);
         await db.Database.UseTransactionAsync(tx, ct);
-        return tx;
+        return new SqliteSnapshot(db, tx);
+    }
+
+    /// <summary>Lets go of the snapshot so the same context can be used again afterwards (EF keeps an enlisted transaction otherwise).</summary>
+    private sealed class SqliteSnapshot(AnchorDb db, SqliteTransaction tx) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync()
+        {
+            await db.Database.UseTransactionAsync(null);
+            await tx.DisposeAsync();
+            await db.Database.CloseConnectionAsync();
+        }
     }
 
     // ---------------------------------------------------------------- What the log says each row should be
@@ -115,6 +148,11 @@ public sealed class IntegrityService(AnchorDb db)
         {
             case "record.created" or "record.updated" or "record.deleted":
                 TrackRow(Table(tables, e.Collection), e);
+                break;
+
+            // Erased on request: the row is gone, and its earlier entries no longer say what it was.
+            case "record.erased" when e.RecordId is not null:
+                Table(tables, e.Collection).Rows.Remove(e.RecordId);
                 break;
 
             case "collection.renamed" or "collection.restored" when Text(e.BeforeJson, "name") is { } from && Text(e.AfterJson, "name") is { } to:

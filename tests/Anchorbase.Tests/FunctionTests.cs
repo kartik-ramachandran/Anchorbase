@@ -162,4 +162,38 @@ public sealed class FunctionTests(TestHost host) : IClassFixture<TestHost>
         var off = await (await p.Owner.PatchAsJsonAsync($"{api}/functions/nightly", new { enabled = false })).Json();
         Assert.Null(off["nextRunAt"]?.GetValue<DateTime?>());
     }
+
+    [Fact]
+    public async Task A_function_can_be_written_in_typescript()
+    {
+        var p = await ShopAsync();
+        var api = $"/v1/projects/{p.Id}";
+        var source = """
+            interface Order { item: string; qty: number; status?: string }
+            interface Row<T> { id: string; data: T }
+            enum Priority { Low = 1, High = 2 }
+            type Answer = { open: number; priority: Priority };
+
+            export default async (req: Request, ctx: any): Promise<Answer> => {
+              const { rows } = await db.table('orders').list({ filter: 'status=eq.open' });
+              const orders = rows as unknown as Row<Order>[];
+              const open: number = orders.filter((o: Row<Order>) => o.data.qty > 0).length;
+              return { open, priority: open > 1 ? Priority.High : Priority.Low };
+            };
+            """;
+        var made = await CreateAsync(p, new { name = "open-orders", language = "typescript", code = source });
+        Assert.Equal("typescript", made["language"]!.GetValue<string>());
+        Assert.Equal(source, made["code"]!.GetValue<string>()); // The source stays as written.
+
+        var res = await p.Owner.PostAsJsonAsync($"{api}/functions/open-orders/invoke", new { });
+        Assert.True(res.IsSuccessStatusCode, await res.Content.ReadAsStringAsync());
+        var answer = await res.Json();
+        Assert.Equal(2, answer["open"]!.GetValue<int>());
+        Assert.Equal(2, answer["priority"]!.GetValue<int>()); // Priority.High, from a TypeScript enum.
+
+        // A syntax error is refused when saving, with where it is.
+        var broken = await p.Owner.PostAsJsonAsync($"{api}/functions", new { name = "broken", language = "typescript", code = "export default async (req: Request => { return 1 }" });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, broken.StatusCode);
+        Assert.Contains("did not compile", (await broken.Json())["message"]!.GetValue<string>());
+    }
 }

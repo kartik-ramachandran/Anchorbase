@@ -19,7 +19,11 @@ using Microsoft.IdentityModel.Tokens;
 namespace Anchorbase.Api.Auth;
 
 public sealed record AppUserDto(
-    string Id, string Email, bool Confirmed, DateTime CreatedAt, DateTime? LastSignInAt, bool Disabled, bool Mfa, IReadOnlyList<string> Providers, JsonNode? Metadata);
+    string Id, string Email, bool Confirmed, DateTime CreatedAt, DateTime? LastSignInAt, bool Disabled, bool Mfa, IReadOnlyList<string> Providers, JsonNode? Metadata)
+{
+    /// <summary>What the project says about the user, for policies: the user sees it but cannot change it.</summary>
+    public JsonNode? Claims { get; init; }
+}
 
 public sealed record AppSession(string AccessToken, string TokenType, int ExpiresIn, long ExpiresAt, string RefreshToken, AppUserDto User);
 
@@ -30,12 +34,16 @@ public sealed record ProviderBody(string Id, string Kind, string? Name, string C
 
 public sealed record AppAuthConfigBody(
     bool? Enabled, bool? AllowSignUp, bool? PasswordSignIn, bool? ConfirmEmail, bool? MagicLinks, bool? RequireMfa,
-    string? SiteUrl, List<string>? RedirectUrls, int? AccessTokenMinutes, List<ProviderBody>? Providers, List<AppTableRule>? Rules);
+    string? SiteUrl, List<string>? RedirectUrls, int? AccessTokenMinutes, List<ProviderBody>? Providers, List<AppTableRule>? Rules,
+    List<string>? AllowedOrigins = null, List<AppBucketRule>? StorageRules = null);
 
 public sealed record AppAuthConfigDto(
     bool Enabled, bool AllowSignUp, bool PasswordSignIn, bool ConfirmEmail, bool MagicLinks, bool RequireMfa, string? SiteUrl,
     IReadOnlyList<string> RedirectUrls, string PublicKey, int AccessTokenMinutes, IReadOnlyList<object> Providers, IReadOnlyList<AppTableRule> Rules,
-    int Users, DateTime UpdatedAt, string UpdatedBy);
+    int Users, DateTime UpdatedAt, string UpdatedBy, IReadOnlyList<string> AllowedOrigins)
+{
+    public IReadOnlyList<AppBucketRule> StorageRules { get; init; } = [];
+}
 
 /// <summary>
 /// Sign-in for a project's own app users, apart from the people who run the project in the studio: email and password
@@ -45,7 +53,7 @@ public sealed record AppAuthConfigDto(
 /// </summary>
 public sealed class AppAuthService(
     AnchorDb db, ProjectWriter writer, IDataProtectionProvider protection, EmailSender email, IHttpClientFactory http,
-    IOptions<AnchorOptions> options, IMemoryCache cache)
+    IOptions<AnchorOptions> options, IMemoryCache cache, Data.ProjectDatabases databases, Regions.ControlPlane directory)
 {
     public const string HttpClientName = "app-auth";
     private const string Purpose = "Anchorbase.AppAuth";
@@ -80,6 +88,7 @@ public sealed class AppAuthService(
             return await query.SingleAsync(c => c.ProjectId == projectId, ct);
         }
 
+        await RegisterPublicKeyAsync(projectId, config.PublicKey, ct);
         return config;
     }
 
@@ -105,7 +114,8 @@ public sealed class AppAuthService(
         c.Enabled, c.AllowSignUp, c.PasswordSignIn, c.ConfirmEmail, c.MagicLinks, c.RequireMfa, c.SiteUrl, Json.Read<List<string>>(c.RedirectUrlsJson),
         c.PublicKey, c.AccessTokenMinutes,
         Json.Read<List<AppProvider>>(c.ProvidersJson).Select(p => (object)new { p.Id, p.Kind, p.Name, p.ClientId, p.Authority, p.Enabled, hasSecret = p.ClientSecretProtected is not null }).ToList(),
-        Json.Read<List<AppTableRule>>(c.RulesJson), await db.AppUsers.CountAsync(u => u.ProjectId == c.ProjectId, ct), c.UpdatedAt, c.UpdatedBy);
+        Json.Read<List<AppTableRule>>(c.RulesJson), await db.AppUsers.CountAsync(u => u.ProjectId == c.ProjectId, ct), c.UpdatedAt, c.UpdatedBy,
+        Json.Read<List<string>>(c.AllowedOriginsJson)) { StorageRules = Json.Read<List<AppBucketRule>>(c.StorageRulesJson) };
 
     public async Task<AppAuthConfigDto> UpdateConfigAsync(Principal owner, string projectId, AppAuthConfigBody body, CancellationToken ct)
     {
@@ -124,6 +134,7 @@ public sealed class AppAuthService(
             if (body.SiteUrl is not null) c.SiteUrl = string.IsNullOrWhiteSpace(body.SiteUrl) ? null : AbsoluteUrl(body.SiteUrl);
             if (body.RedirectUrls is not null) c.RedirectUrlsJson = Json.Write(body.RedirectUrls.Where(u => !string.IsNullOrWhiteSpace(u)).Select(AbsoluteUrl).Distinct().ToList());
             if (body.AccessTokenMinutes is { } minutes) c.AccessTokenMinutes = Math.Clamp(minutes, 5, 24 * 60);
+            if (body.AllowedOrigins is not null) c.AllowedOriginsJson = Json.Write(Security.Cors.CleanOrigins(body.AllowedOrigins));
             if (body.Providers is not null)
             {
                 var old = Json.Read<List<AppProvider>>(c.ProvidersJson).ToDictionary(p => p.Id);
@@ -149,16 +160,31 @@ public sealed class AppAuthService(
                 var tables = (await scope.Db.Collections.AsNoTracking().Where(x => x.ProjectId == projectId).ToListAsync(ct)).ToDictionary(x => x.Name);
                 foreach (var r in body.Rules)
                 {
+                    if (string.IsNullOrWhiteSpace(r?.Table)) throw new ApiError(422, "invalid", "Each rule names its table.");
                     if (!tables.TryGetValue(r.Table, out var table)) throw new ApiError(422, "invalid", $"No table '{r.Table}'.");
                     if (r.Read is not ("none" or "own" or "all") || r.AnonRead is not ("none" or "all")) throw new ApiError(422, "invalid", $"{r.Table}: read is none, own or all; anonRead is none or all.");
-                    var mine = r.Read == "own" || r.Insert || r.Update || r.Delete;
-                    if (mine && r.OwnerField is null && (r.Read == "own" || r.Update || r.Delete))
-                        throw new ApiError(422, "invalid", $"{r.Table}: name the field that holds the owner's user id.");
+                    // Updates and deletes reach rows the user owns, or (with a read policy) rows the policy shows them.
+                    if (r.OwnerField is null && (r.Read == "own" || ((r.Update || r.Delete) && string.IsNullOrWhiteSpace(r.ReadWhere))))
+                        throw new ApiError(422, "invalid", $"{r.Table}: name the field that holds the owner's user id, or give a readWhere policy.");
+                    if (AppRules.PolicyProblem(r) is { } policy) throw new ApiError(422, "invalid", policy);
                     if (r.OwnerField is { } f && Json.Read<List<FieldDef>>(table.FieldsJson).FirstOrDefault(x => x.Name == f) is not { Type: "string" })
                         throw new ApiError(422, "invalid", $"{r.Table}: the owner field must be a text field of the table, and '{f}' is not.");
                 }
 
                 c.RulesJson = Json.Write(body.Rules.GroupBy(r => r.Table).Select(g => g.Last()).ToList());
+            }
+
+            if (body.StorageRules is not null)
+            {
+                var buckets = await scope.Db.Buckets.AsNoTracking().Where(x => x.ProjectId == projectId).Select(x => x.Name).ToListAsync(ct);
+                foreach (var b in body.StorageRules)
+                {
+                    if (string.IsNullOrWhiteSpace(b?.Bucket) || !buckets.Contains(b.Bucket)) throw new ApiError(422, "invalid", $"No bucket '{b?.Bucket}'.");
+                    if (b.Read is not ("none" or "own" or "all") || b.Write is not ("none" or "own"))
+                        throw new ApiError(422, "invalid", $"{b.Bucket}: read is none, own or all; write is none or own.");
+                }
+
+                c.StorageRulesJson = Json.Write(body.StorageRules.GroupBy(b => b.Bucket).Select(g => g.Last()).ToList());
             }
 
             c.UpdatedAt = Clock.Now();
@@ -190,6 +216,7 @@ public sealed class AppAuthService(
             return c;
         }, ct);
         cache.Remove(ConfigKey(projectId));
+        if (what == "public-key") await RegisterPublicKeyAsync(projectId, config.PublicKey, ct);
         return await DtoAsync(config, ct);
     }
 
@@ -224,7 +251,11 @@ public sealed class AppAuthService(
     private async Task<AppAuthConfig?> CachedConfigAsync(string projectId, CancellationToken ct)
     {
         if (cache.TryGetValue(ConfigKey(projectId), out AppAuthConfig? c)) return c;
-        c = await db.AppAuthConfigs.AsNoTracking().SingleOrDefaultAsync(x => x.ProjectId == projectId, ct);
+        // From the project's own database, whatever this request's route is bound to: a token can arrive on a path with
+        // no project in it (/v1/me), and the home database knows nothing of the project's sign-in settings. Caching that
+        // "nothing" would turn sign-in off for every user of the project for a while.
+        await using var own = databases.Open(projectId);
+        c = await own.AppAuthConfigs.AsNoTracking().SingleOrDefaultAsync(x => x.ProjectId == projectId, ct);
         cache.Set(ConfigKey(projectId), c, TimeSpan.FromSeconds(10));
         return c;
     }
@@ -264,7 +295,8 @@ public sealed class AppAuthService(
         {
             var c = await db.AppAuthConfigs.AsNoTracking().SingleOrDefaultAsync(x => x.PublicKey == token, ct);
             if (c is null || !c.Enabled) return null;
-            return AppRules.PrincipalFor(c.ProjectId, new AppUserContext(null, null, "aal1", c.RequireMfa, Rules(c)));
+            await RegisterPublicKeyAsync(c.ProjectId, token, ct); // Keys made before the directory knew them.
+            return AppRules.PrincipalFor(c.ProjectId, new AppUserContext(null, null, "aal1", c.RequireMfa, Rules(c)) { Buckets = BucketRules(c) });
         }
 
         if (token.Count(ch => ch == '.') != 2 || !token.StartsWith("eyJ", StringComparison.Ordinal)) return null;
@@ -282,15 +314,64 @@ public sealed class AppAuthService(
         if (!result.IsValid) throw new ApiError(401, "invalid_token", result.Exception is SecurityTokenExpiredException ? "The token has expired. Refresh it." : "The token is not valid.");
         var sub = result.Claims["sub"].ToString()!;
         // A deleted or turned-off account stops working at once, whatever its token says.
-        var account = await db.AppUsers.AsNoTracking().Where(u => u.Id == sub && u.ProjectId == projectId).Select(u => new { u.DisabledAt }).SingleOrDefaultAsync(ct);
+        var account = await db.AppUsers.AsNoTracking().Where(u => u.Id == sub && u.ProjectId == projectId).Select(u => new { u.DisabledAt, u.ClaimsJson }).SingleOrDefaultAsync(ct);
         if (account is null || account.DisabledAt is not null) throw new ApiError(401, "unauthorized", "This account is turned off or no longer exists.");
-        return AppRules.PrincipalFor(projectId, new AppUserContext(sub, result.Claims["email"].ToString(), result.Claims["aal"].ToString()!, config.RequireMfa, Rules(config)));
+        return AppRules.PrincipalFor(projectId, new AppUserContext(sub, result.Claims["email"].ToString(), result.Claims["aal"].ToString()!, config.RequireMfa, Rules(config))
+        {
+            Claims = (Json.Parse(account.ClaimsJson) as JsonObject ?? []).ToDictionary(kv => kv.Key, kv => kv.Value?.DeepClone()),
+            Buckets = BucketRules(config),
+        });
     }
 
     private static Dictionary<string, AppTableRule> Rules(AppAuthConfig c) => Json.Read<List<AppTableRule>>(c.RulesJson).ToDictionary(r => r.Table);
 
+    /// <summary>
+    /// Puts a publishable key in the key directory, so a request that names no project in its path (GraphQL at
+    /// /graphql/v1) still finds the project's database. Once per key per server.
+    /// </summary>
+    private async Task RegisterPublicKeyAsync(string projectId, string publicKey, CancellationToken ct)
+    {
+        var hash = Keys.Hash(publicKey);
+        if (cache.TryGetValue($"pkreg:{hash}", out _)) return;
+        await directory.RegisterKeysAsync(projectId, options.Value.Region, [hash], ct);
+        cache.Set($"pkreg:{hash}", true, TimeSpan.FromHours(1));
+    }
+
+    /// <summary>The project an app user's token names (its "ref"), read without checking it: only to find the database.</summary>
+    public static string? ProjectOfToken(string token)
+    {
+        if (token.Count(ch => ch == '.') != 2) return null;
+        try { return new JsonWebToken(token).TryGetPayloadValue("ref", out string? projectId) ? projectId : null; }
+        catch (ArgumentException) { return null; }
+    }
+
+    private static Dictionary<string, AppBucketRule> BucketRules(AppAuthConfig c) => Json.Read<List<AppBucketRule>>(c.StorageRulesJson).ToDictionary(b => b.Bucket);
+
+    /// <summary>
+    /// What the project says about one of its app users (team, plan, role…), for policies to use as {claims.name}.
+    /// Only the project sets these; the user cannot. The whole set is replaced.
+    /// </summary>
+    public async Task<JsonObject> SetClaimsAsync(Principal owner, string projectId, string userId, JsonObject claims, CancellationToken ct)
+    {
+        RequireOwner(owner);
+        if (claims.Any(kv => !System.Text.RegularExpressions.Regex.IsMatch(kv.Key, "^[a-zA-Z0-9_]{1,64}$")))
+            throw new ApiError(422, "invalid", "Claim names are letters, digits and underscores.");
+        if (claims.ToJsonString().Length > 8192) throw new ApiError(422, "invalid", "Claims are at most 8 KB.");
+        await writer.WriteAsync(projectId, async scope =>
+        {
+            var user = await scope.Db.AppUsers.SingleOrDefaultAsync(u => u.ProjectId == projectId && u.Id == userId, ct)
+                       ?? throw new ApiError(404, "not_found", "No such user.");
+            var before = user.ClaimsJson;
+            user.ClaimsJson = claims.ToJsonString();
+            scope.Audit(owner.Actor, "auth.user_claims_changed", "auth.users", userId, before, user.ClaimsJson);
+            return true;
+        }, ct);
+        return claims;
+    }
+
     private static AppUserDto UserDto(AppUser u, IReadOnlyList<string> providers) => new(
-        u.Id, u.Email, u.EmailConfirmedAt is not null, u.CreatedAt, u.LastSignInAt, u.DisabledAt is not null, u.MfaEnabledAt is not null, providers, Json.Parse(u.MetadataJson));
+        u.Id, u.Email, u.EmailConfirmedAt is not null, u.CreatedAt, u.LastSignInAt, u.DisabledAt is not null, u.MfaEnabledAt is not null, providers, Json.Parse(u.MetadataJson))
+    { Claims = Json.Parse(u.ClaimsJson) };
 
     private async Task<string> OneTimeAsync(AppAuthConfig c, AppUser? user, string kind, object? data, TimeSpan life, CancellationToken ct)
     {

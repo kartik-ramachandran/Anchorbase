@@ -17,15 +17,28 @@ public static class AuditChain
 {
     public static readonly string Genesis = new('0', 64);
 
+    /// <summary>The format new entries are written in: see <see cref="AuditEntry.Format"/>.</summary>
+    public const int CurrentFormat = 1;
+
+    /// <summary>SHA-256 of an entry's before or after JSON, as format 1 hashes it; empty for none.</summary>
+    public static string Digest(string? json) =>
+        json is null ? "" : Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(json)));
+
+    /// <summary>The data side of a format 1 entry: the digest kept at erasure, or the digest of the JSON still there.</summary>
+    private static string Side(string? json, string? erasedDigest) => erasedDigest ?? Digest(json);
+
     public static string Hash(AuditEntry e)
     {
         var sb = new StringBuilder();
+        var (before, after) = e.Format >= 1
+            ? ("sha256:" + Side(e.BeforeJson, e.BeforeDigest), "sha256:" + Side(e.AfterJson, e.AfterDigest))
+            : (e.BeforeJson ?? "", e.AfterJson ?? "");
         // Length-prefixed, so no field value can be crafted to look like a field boundary.
         foreach (var field in new[]
                  {
                      e.PrevHash, e.ProjectId, e.Seq.ToString(CultureInfo.InvariantCulture), Clock.Format(e.At),
                      e.ActorId, e.ActorName, e.ActorKind, e.Action, e.Collection ?? "", e.RecordId ?? "",
-                     e.BeforeJson ?? "", e.AfterJson ?? "", e.Detail ?? "",
+                     before, after, e.Detail ?? "",
                  })
         {
             sb.Append(field.Length.ToString(CultureInfo.InvariantCulture)).Append(':').Append(field).Append('|');
@@ -34,7 +47,11 @@ public static class AuditChain
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())));
     }
 
-    public sealed record VerifyResult(bool Valid, long Entries, string Head, long? BrokenAtSeq, string? Problem);
+    /// <summary>
+    /// Erased: entries whose data was erased (on request, with an erasure on record). ErasedUnchecked: those of them
+    /// written before format 1, whose own contents can no longer be checked; their place in the chain still is.
+    /// </summary>
+    public sealed record VerifyResult(bool Valid, long Entries, string Head, long? BrokenAtSeq, string? Problem, int Erased = 0, int ErasedUnchecked = 0);
 
     /// <summary>Walks the chain in order and reports the first entry that does not match.</summary>
     public static VerifyResult Verify(IEnumerable<AuditEntry> ordered, Project project)
@@ -49,19 +66,25 @@ public static class AuditChain
     }
 
     /// <summary>Checks a chain one entry at a time, so it need not all be in memory.</summary>
-    public sealed class Walker
+    public sealed class Walker(long fromSeq = 0, string? fromHash = null)
     {
-        private string _prev = Genesis;
-        private long _count;
+        private string _prev = fromHash ?? Genesis;
+        private long _count = fromSeq;
         private VerifyResult? _broken;
+        private readonly List<long> _erased = [];
+        private readonly HashSet<long> _erasureOnRecord = [];
+        private int _unchecked;
 
         /// <summary>Takes the next entry. False when it does not fit, after which there is no point going on.</summary>
         public bool Add(AuditEntry e)
         {
             _count++;
+            // An entry erased before format 1 cannot be rehashed (its data is gone); its link to the chain still is checked.
+            var legacyErased = e.ErasedAt is not null && e.Format < 1;
             var problem = e.Seq != _count ? $"Sequence gap: expected {_count}, found {e.Seq}."
                 : e.PrevHash != _prev ? "Entry does not link to the previous entry's hash."
-                : Hash(e) != e.Hash ? "Entry's contents do not match its hash."
+                : e.ErasedAt is null && (e.BeforeDigest is not null || e.AfterDigest is not null) ? "Entry has digests in place of data but was never erased."
+                : !legacyErased && Hash(e) != e.Hash ? "Entry's contents do not match its hash."
                 : null;
             if (problem is not null)
             {
@@ -69,14 +92,34 @@ public static class AuditChain
                 return false;
             }
 
+            if (e.ErasedAt is not null)
+            {
+                _erased.Add(e.Seq);
+                if (legacyErased) _unchecked++;
+            }
+
+            if (e.Action == "record.erased") _erasureOnRecord.UnionWith(ErasedSeqs(e.AfterJson));
             _prev = e.Hash;
             return true;
         }
 
-        public VerifyResult Finish(Project project) =>
-            _broken ?? (_prev != project.LastAuditHash || _count != project.LastSeq
-                ? new(false, _count, _prev, null, "Chain ends before the project's recorded head: entries are missing.")
-                : new(true, _count, _prev, null, null));
+        public VerifyResult Finish(Project project)
+        {
+            if (_broken is not null) return _broken;
+            if (_prev != project.LastAuditHash || _count != project.LastSeq)
+                return new(false, _count, _prev, null, "Chain ends before the project's recorded head: entries are missing.");
+            // Data may only disappear from the log through an erasure that is itself in the log.
+            if (_erased.FirstOrDefault(s => !_erasureOnRecord.Contains(s)) is var missing and > 0)
+                return new(false, _count, _prev, missing, $"Entry {missing} had its data removed, but no erasure of it is on record.", _erased.Count, _unchecked);
+            return new(true, _count, _prev, null, null, _erased.Count, _unchecked);
+        }
+
+        private static IEnumerable<long> ErasedSeqs(string? json)
+        {
+            if (json is null) return [];
+            try { return (System.Text.Json.Nodes.JsonNode.Parse(json)?["seqs"] as System.Text.Json.Nodes.JsonArray ?? []).Select(n => n!.GetValue<long>()).ToList(); }
+            catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidOperationException or FormatException) { return []; }
+        }
     }
 }
 
@@ -147,11 +190,29 @@ public sealed class SilverBuffer
 }
 
 /// <summary>One project's write in progress. Hands out sequence numbers and appends audit entries.</summary>
-public sealed class WriteScope(AnchorDb db, Project project, Dictionary<string, CollectionDef>? tables = null)
+/// <summary>What the writes of one group commit share: settings read once for all of them.</summary>
+public sealed class WriteGroup
+{
+    /// <summary>The project's governance settings, read by the first write that needs them; dropped when a write changes them.</summary>
+    public ProjectGovernance? Governance { get; set; }
+}
+
+public sealed class WriteScope(AnchorDb db, Project project, Dictionary<string, CollectionDef>? tables = null, WriteGroup? group = null)
 {
     public AnchorDb Db { get; } = db;
     public Project Project { get; } = project;
     public bool Changed { get; private set; }
+
+    private ProjectGovernance? _governance;
+
+    /// <summary>The project's governance settings, read once per write.</summary>
+    public async Task<ProjectGovernance> GovernanceAsync(CancellationToken ct)
+    {
+        if (_governance is not null) return _governance;
+        _governance = group?.Governance ?? await Governance.LoadAsync(Db, Project.Id, ct);
+        if (group is not null) group.Governance = _governance;
+        return _governance;
+    }
 
     /// <summary>Table definitions already read in this group of writes: each is looked up once, not once per write.</summary>
     private readonly Dictionary<string, CollectionDef> _tables = tables ?? new(StringComparer.Ordinal);
@@ -285,7 +346,7 @@ public sealed class WriteScope(AnchorDb db, Project project, Dictionary<string, 
         {
             await using var copy = await conn.BeginBinaryImportAsync(
                 "COPY \"AuditEntries\" (\"ProjectId\", \"Seq\", \"At\", \"ActorId\", \"ActorName\", \"ActorKind\", \"Action\", \"Collection\", " +
-                "\"RecordId\", \"BeforeJson\", \"AfterJson\", \"Detail\", \"PrevHash\", \"Hash\") FROM STDIN (FORMAT BINARY)", ct);
+                "\"RecordId\", \"BeforeJson\", \"AfterJson\", \"Detail\", \"PrevHash\", \"Hash\", \"Format\") FROM STDIN (FORMAT BINARY)", ct);
             foreach (var e in audits.Select(x => x.Entity).OrderBy(x => x.Seq))
             {
                 await copy.StartRowAsync(ct);
@@ -303,6 +364,7 @@ public sealed class WriteScope(AnchorDb db, Project project, Dictionary<string, 
                 await WriteTextAsync(copy, e.Detail, ct);
                 await copy.WriteAsync(e.PrevHash, NpgsqlTypes.NpgsqlDbType.Text, ct);
                 await copy.WriteAsync(e.Hash, NpgsqlTypes.NpgsqlDbType.Text, ct);
+                await copy.WriteAsync(e.Format, NpgsqlTypes.NpgsqlDbType.Integer, ct);
             }
 
             await copy.CompleteAsync(ct);
@@ -360,6 +422,7 @@ public sealed class WriteScope(AnchorDb db, Project project, Dictionary<string, 
             AfterJson = after,
             Detail = detail,
             PrevHash = string.IsNullOrEmpty(Project.LastAuditHash) ? AuditChain.Genesis : Project.LastAuditHash,
+            Format = AuditChain.CurrentFormat,
         };
         entry.Hash = AuditChain.Hash(entry);
 
@@ -367,6 +430,7 @@ public sealed class WriteScope(AnchorDb db, Project project, Dictionary<string, 
         Project.LastAuditHash = entry.Hash;
         Db.AuditEntries.Add(entry);
         Changed = true;
+        Infrastructure.Telemetry.AuditEntries.Add(1, new("action", action), new("actor", actor.Kind));
         return entry;
     }
 }
@@ -388,6 +452,14 @@ public sealed class ProjectWriter(AnchorDb db, ILogger<ProjectWriter> log, Realt
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> SqliteTurns = new();
 
     public async Task<T> WriteAsync<T>(string projectId, Func<WriteScope, Task<T>> work, CancellationToken ct)
+    {
+        using var activity = Infrastructure.Telemetry.Source.StartActivity("project.write");
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        try { return await WriteCoreAsync(projectId, work, ct); }
+        finally { Infrastructure.Telemetry.WriteDuration.Record(System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds); }
+    }
+
+    private async Task<T> WriteCoreAsync<T>(string projectId, Func<WriteScope, Task<T>> work, CancellationToken ct)
     {
         if (db.Database.IsNpgsql()) return await batcher.EnqueueAsync(projectId, work, ct);
 
@@ -557,6 +629,7 @@ public sealed class WriteBatcher(IServiceScopeFactory scopes, Realtime.ChangeNot
         var anyChange = false;
         var silver = new SilverBuffer(); // The group's silver rows, written once before the commit.
         var tables = new Dictionary<string, CollectionDef>(StringComparer.Ordinal);
+        var group = new WriteGroup(); // Governance read once for the group, not once per write.
         InsideProject.Value = projectId;
         try
         {
@@ -569,8 +642,10 @@ public sealed class WriteBatcher(IServiceScopeFactory scopes, Realtime.ChangeNot
                     continue;
                 }
 
-                var scope = new WriteScope(db, project, tables);
+                var scope = new WriteScope(db, project, tables, group);
                 var (changed, error) = await item.RunAsync(scope);
+                // A write that changed the settings: the writes after it read them afresh.
+                if (db.ChangeTracker.Entries<ProjectGovernance>().Any(e => e.State is EntityState.Added or EntityState.Modified)) group.Governance = null;
                 Exception? databaseError = error is System.Data.Common.DbException or DbUpdateException ? error : null;
                 if (error is null && changed)
                 {

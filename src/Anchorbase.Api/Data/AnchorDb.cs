@@ -45,6 +45,15 @@ public sealed class AnchorDb(DbContextOptions<AnchorDb> options) : DbContext(opt
     public DbSet<StreamMember> StreamMembers => Set<StreamMember>();
     public DbSet<StreamCursor> StreamCursors => Set<StreamCursor>();
     public DbSet<KafkaNode> KafkaNodes => Set<KafkaNode>();
+    public DbSet<ProposalComment> ProposalComments => Set<ProposalComment>();
+    public DbSet<ProjectGovernance> Governance => Set<ProjectGovernance>();
+    public DbSet<AccessLogEntry> AccessLog => Set<AccessLogEntry>();
+    public DbSet<AuditAnchor> AuditAnchors => Set<AuditAnchor>();
+    public DbSet<AuditSink> AuditSinks => Set<AuditSink>();
+    public DbSet<IdempotencyRecord> Idempotency => Set<IdempotencyRecord>();
+    public DbSet<ProjectBranch> Branches => Set<ProjectBranch>();
+    public DbSet<DatabaseServer> DatabaseServers => Set<DatabaseServer>();
+    public DbSet<RegionStamp> RegionStamps => Set<RegionStamp>();
 
     /// <summary>A connection string that starts with Host= is PostgreSQL; anything else is SQLite.</summary>
     public static bool IsPostgres(string connectionString) =>
@@ -109,6 +118,26 @@ public sealed class AnchorDb(DbContextOptions<AnchorDb> options) : DbContext(opt
         });
 
         b.Entity<Bucket>(e => e.HasKey(x => new { x.ProjectId, x.Name }));
+        b.Entity<ProposalComment>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.HasIndex(x => new { x.ProjectId, x.ProposalId });
+        });
+        b.Entity<ProjectGovernance>(e => e.HasKey(x => x.ProjectId));
+        b.Entity<AuditAnchor>(e => e.HasKey(x => new { x.ProjectId, x.Seq }));
+        b.Entity<AuditSink>(e => { e.HasKey(x => x.Id); e.HasIndex(x => x.OwnerId); });
+        b.Entity<ProjectBranch>(e => e.HasKey(x => new { x.ParentId, x.BranchId }));
+        b.Entity<DatabaseServer>(e => e.HasKey(x => x.Name));
+        b.Entity<RegionStamp>(e => { e.HasKey(x => x.Id); e.Property(x => x.Id).ValueGeneratedNever(); });
+        b.Entity<IdempotencyRecord>(e => { e.HasKey(x => new { x.ProjectId, x.ActorId, x.Key }); e.HasIndex(x => x.CreatedAt); });
+
+        b.Entity<AccessLogEntry>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.HasIndex(x => new { x.ProjectId, x.ActorId, x.At });
+            e.HasIndex(x => new { x.ProjectId, x.At });
+        });
+        b.Entity<Proposal>().HasIndex(x => new { x.ProjectId, x.ChangeSetId });
         b.Entity<StoredFile>(e => e.HasKey(x => new { x.ProjectId, x.Bucket, x.Path }));
 
         b.Entity<Webhook>(e =>

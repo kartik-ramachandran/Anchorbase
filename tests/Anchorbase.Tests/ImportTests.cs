@@ -187,23 +187,23 @@ public sealed class ImportTests(TestHost host) : IClassFixture<TestHost>
     public async Task A_csv_file_imports_with_types_worked_out_from_the_values()
     {
         var p = await host.CreateProjectAsync();
-        const string csv = "Address,Bedrooms,Price,Sold,Listed On\n\"12 Kauri Rd, Ponsonby\",3,1250000.5,true,2026-11-02\n5 Rata St,4,980000,false,2026-10-15\n";
+        const string csv = "Customer,Lines,Amount,Paid,Issued On\n\"Kauri Traders, Ltd\",3,1250.5,true,2026-11-02\nRata Supplies,4,980,false,2026-10-15\n";
         var res = await p.Owner.PostAsJsonAsync($"/v1/projects/{p.Id}/import/apply",
-            new { source = new { kind = "csv", text = csv, tableName = "Listings" } });
+            new { source = new { kind = "csv", text = csv, tableName = "Invoices" } });
         var body = await res.Json();
         Assert.Equal(2, body["inserted"]!.GetValue<int>());
 
         var collection = (await (await p.Owner.GetAsync($"/v1/projects/{p.Id}/collections")).Json())[0]!;
-        Assert.Equal("listings", collection["name"]!.GetValue<string>());
+        Assert.Equal("invoices", collection["name"]!.GetValue<string>());
         var types = collection["fields"]!.AsArray().ToDictionary(f => f!["name"]!.GetValue<string>(), f => f!["type"]!.GetValue<string>());
-        Assert.Equal("string", types["address"]);
-        Assert.Equal("integer", types["bedrooms"]);
-        Assert.Equal("number", types["price"]);
-        Assert.Equal("boolean", types["sold"]);
-        Assert.Equal("date", types["listed_on"]);
+        Assert.Equal("string", types["customer"]);
+        Assert.Equal("integer", types["lines"]);
+        Assert.Equal("number", types["amount"]);
+        Assert.Equal("boolean", types["paid"]);
+        Assert.Equal("date", types["issued_on"]);
 
-        var rows = await (await p.Owner.GetAsync($"/v1/projects/{p.Id}/collections/listings/records?address=12%20Kauri%20Rd%2C%20Ponsonby")).Json();
-        Assert.Equal(3, rows[0]!["data"]!["bedrooms"]!.GetValue<long>());
+        var rows = await (await p.Owner.GetAsync($"/v1/projects/{p.Id}/collections/invoices/records?customer=Kauri%20Traders%2C%20Ltd")).Json();
+        Assert.Equal(3, rows[0]!["data"]!["lines"]!.GetValue<long>());
     }
 
     [Fact]
@@ -217,8 +217,8 @@ public sealed class ImportTests(TestHost host) : IClassFixture<TestHost>
                 await conn.OpenAsync();
                 var cmd = conn.CreateCommand();
                 cmd.CommandText = """
-                    CREATE TABLE Suburbs (SuburbId INTEGER PRIMARY KEY, Name TEXT NOT NULL, MedianPrice REAL);
-                    INSERT INTO Suburbs VALUES (1, 'Ponsonby', 1850000), (2, 'Onehunga', 1100000.5);
+                    CREATE TABLE Regions (RegionId INTEGER PRIMARY KEY, Name TEXT NOT NULL, MedianInvoice REAL);
+                    INSERT INTO Regions VALUES (1, 'Northland', 1850), (2, 'Waikato', 1100.5);
                     CREATE TABLE notes (body TEXT);
                     INSERT INTO notes VALUES ('no key here');
                     """;
@@ -229,14 +229,14 @@ public sealed class ImportTests(TestHost host) : IClassFixture<TestHost>
             var p = await host.CreateProjectAsync();
             var res = await (await p.Owner.PostAsJsonAsync($"/v1/projects/{p.Id}/import/apply", new
             {
-                source = new { kind = "database", engine = "sqlite", connectionString = $"Data Source={file}", targetSchema = "geo" },
+                source = new { kind = "database", engine = "sqlite", connectionString = $"Data Source={file}", targetSchema = "sales" },
             })).Json();
             Assert.Equal(3, res["inserted"]!.GetValue<int>());
 
-            var ponsonby = await (await p.Owner.GetAsync($"/v1/projects/{p.Id}/collections/geo.suburbs/records/1")).Json();
-            Assert.Equal("Ponsonby", ponsonby["data"]!["name"]!.GetValue<string>());
-            Assert.Equal(1850000m, ponsonby["data"]!["median_price"]!.GetValue<decimal>());
-            var notes = await (await p.Owner.GetAsync($"/v1/projects/{p.Id}/collections/geo.notes/records")).Json();
+            var northland = await (await p.Owner.GetAsync($"/v1/projects/{p.Id}/collections/sales.regions/records/1")).Json();
+            Assert.Equal("Northland", northland["data"]!["name"]!.GetValue<string>());
+            Assert.Equal(1850m, northland["data"]!["median_invoice"]!.GetValue<decimal>());
+            var notes = await (await p.Owner.GetAsync($"/v1/projects/{p.Id}/collections/sales.notes/records")).Json();
             Assert.Single(notes.AsArray());
         }
         finally

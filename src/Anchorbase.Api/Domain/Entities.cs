@@ -40,6 +40,12 @@ public sealed class Project
 
     /// <summary>Set when the project moved to another region: this row is only a forwarding stub, with no data left here.</summary>
     public DateTime? MovedAt { get; set; }
+
+    /// <summary>For a preview branch: the project it was made from, which its changes merge back into.</summary>
+    public string? BranchOf { get; set; }
+
+    /// <summary>For a preview branch: its name, such as a git branch ("feature/credit-limits").</summary>
+    public string? BranchName { get; set; }
 }
 
 /// <summary>A typed collection of records, defined by its fields.</summary>
@@ -132,6 +138,23 @@ public sealed class ApiKey
     public string GrantsJson { get; set; } = "[]";
     public DateTime CreatedAt { get; set; }
     public DateTime? RevokedAt { get; set; }
+
+    /// <summary>After this, the key stops working. Null: it does not expire.</summary>
+    public DateTime? ExpiresAt { get; set; }
+
+    /// <summary>Set while the key is paused: it is refused until someone resumes it. The reason says who or what paused it.</summary>
+    public DateTime? PausedAt { get; set; }
+
+    public string? PausedReason { get; set; }
+
+    /// <summary>The most changes (applied or proposed) the key may make in a day. Null: no limit.</summary>
+    public int? WritesPerDay { get; set; }
+
+    /// <summary>When the key last made a request (to the minute).</summary>
+    public DateTime? LastUsedAt { get; set; }
+
+    /// <summary>The key this one replaced when it was rotated, so the studio can show the line of keys.</summary>
+    public string? RotatedFrom { get; set; }
 }
 
 /// <summary>A change an agent asked for that waits for a person to approve or reject it.</summary>
@@ -156,6 +179,158 @@ public sealed class Proposal
     public DateTime CreatedAt { get; set; }
     public DateTime? DecidedAt { get; set; }
     public long? ResultVersion { get; set; }
+
+    /// <summary>How many different people must approve before it applies (a policy can ask for two).</summary>
+    public int RequiredApprovals { get; set; } = 1;
+
+    /// <summary>Approvals so far, while more are needed: [{ id, name, at, note }].</summary>
+    public string ApprovalsJson { get; set; } = "[]";
+
+    /// <summary>The policy that held it, if one did.</summary>
+    public string? Policy { get; set; }
+
+    /// <summary>Changes asked for together share a set: approved or rejected as one.</summary>
+    public string? ChangeSetId { get; set; }
+
+    /// <summary>A pending proposal past this is expired and can no longer be approved.</summary>
+    public DateTime? ExpiresAt { get; set; }
+
+    public DateTime? NotifiedAt { get; set; }
+    public DateTime? RemindedAt { get; set; }
+}
+
+/// <summary>A note on a proposal, by the agent or a person: questions, answers, why it was rejected.</summary>
+public sealed class ProposalComment
+{
+    public string Id { get; set; } = "";
+    public string ProjectId { get; set; } = "";
+    public string ProposalId { get; set; } = "";
+    public string ById { get; set; } = "";
+    public string ByName { get; set; } = "";
+    public string ByKind { get; set; } = "";
+    public string Text { get; set; } = "";
+    public DateTime At { get; set; }
+}
+
+/// <summary>
+/// How a project governs changes: approval policies, who may approve, notifications, the agents' kill switch and
+/// scheduled checks. One row per project; changing it is audited.
+/// </summary>
+public sealed class ProjectGovernance
+{
+    public string ProjectId { get; set; } = "";
+
+    /// <summary>Approval policies, first match wins (see Services.ApprovalPolicy).</summary>
+    public string PoliciesJson { get; set; } = "[]";
+
+    /// <summary>Only signed-in people approve; keys (even owner keys) cannot.</summary>
+    public bool ApprovalsByPeopleOnly { get; set; }
+
+    /// <summary>People approve only from a session with a second factor (an authenticator, or single sign-on).</summary>
+    public bool RequireStrongAuthToApprove { get; set; }
+
+    /// <summary>Pending proposals expire after this many hours. 0: never.</summary>
+    public int ProposalLifetimeHours { get; set; } = 168;
+
+    /// <summary>Remind approvers about a proposal still pending after this many hours. 0: no reminder.</summary>
+    public int RemindAfterHours { get; set; } = 24;
+
+    /// <summary>Who hears about new proposals, problems and paused agents. Empty: the organisation's owners and admins.</summary>
+    public string NotifyEmailsJson { get; set; } = "[]";
+
+    /// <summary>Slack and Microsoft Teams incoming-webhook addresses, encrypted.</summary>
+    public string? SlackWebhookProtected { get; set; }
+
+    public string? TeamsWebhookProtected { get; set; }
+
+    /// <summary>The kill switch: every agent key in the project is refused while set.</summary>
+    public DateTime? AgentsPausedAt { get; set; }
+
+    public string? AgentsPausedBy { get; set; }
+
+    /// <summary>An agent key making more changes than this in a minute is paused at once and people are told. 0: off.</summary>
+    public int PauseAgentAbovePerMinute { get; set; } = 600;
+
+    /// <summary>How often the audit check runs by itself, in hours. 0: only when asked.</summary>
+    public int VerifyEveryHours { get; set; } = 24;
+
+    public DateTime? LastVerifiedAt { get; set; }
+    public long LastVerifiedSeq { get; set; }
+    public string? LastVerifiedHash { get; set; }
+    public bool? LastVerifyValid { get; set; }
+
+    /// <summary>
+    /// The last check of the whole log and every row. Checks in between only walk the entries written since the last
+    /// one (cheap on a long log); a full one runs every <see cref="FullVerifyEveryDays"/> days.
+    /// </summary>
+    public DateTime? LastFullVerifiedAt { get; set; }
+
+    /// <summary>When this project was last backed up on schedule (claimed by one server at a time).</summary>
+    public DateTime? LastBackupAt { get; set; }
+
+    public int FullVerifyEveryDays { get; set; } = 7;
+
+    public DateTime UpdatedAt { get; set; }
+    public string UpdatedBy { get; set; } = "";
+}
+
+/// <summary>
+/// A signed statement of the audit chain's head (project, sequence number, hash, time), kept here and published to
+/// storage outside the database: a write-once bucket, a folder, or another service. Rewriting the log, even all of it
+/// consistently, no longer matches the anchors already published.
+/// </summary>
+public sealed class AuditAnchor
+{
+    public string ProjectId { get; set; } = "";
+    public long Seq { get; set; }
+    public string Hash { get; set; } = "";
+    public DateTime At { get; set; }
+
+    /// <summary>The signed text: a small JSON object, signed byte for byte.</summary>
+    public string Payload { get; set; } = "";
+
+    public string KeyId { get; set; } = "";
+
+    /// <summary>ES256 (ECDSA P-256 with SHA-256), raw r||s, base64url.</summary>
+    public string Signature { get; set; } = "";
+
+    /// <summary>Where it was published, for people; null when only kept here.</summary>
+    public string? Location { get; set; }
+}
+
+/// <summary>A key that signs audit anchors. Its public half is served at /.well-known/anchorbase-anchor-keys.</summary>
+public sealed class AnchorSigningKey
+{
+    public string Id { get; set; } = "";
+    public string PublicKeyPem { get; set; } = "";
+
+    /// <summary>The private key, encrypted with the deployment's data protection keys.</summary>
+    public string PrivateKeyProtected { get; set; } = "";
+
+    public DateTime CreatedAt { get; set; }
+}
+
+/// <summary>What agents read: counted per agent, table and minute, kept apart from the audit chain (reads change nothing).</summary>
+public sealed class AccessLogEntry
+{
+    public long Id { get; set; }
+    public string ProjectId { get; set; } = "";
+    public string ActorId { get; set; } = "";
+    public string ActorName { get; set; } = "";
+    public string Collection { get; set; } = "";
+
+    /// <summary>read, query, search, history, pull or stream.</summary>
+    public string Action { get; set; } = "";
+
+    public int Count { get; set; }
+
+    /// <summary>A few of the row ids read, for a person looking at what an agent saw.</summary>
+    public string? SampleIds { get; set; }
+
+    /// <summary>rest, mcp, graphql, a2a, sync, kafka.</summary>
+    public string? Via { get; set; }
+
+    public DateTime At { get; set; }
 }
 
 public static class ProposalStatus
@@ -164,6 +339,9 @@ public static class ProposalStatus
     public const string Applied = "applied";
     public const string Rejected = "rejected";
     public const string Conflicted = "conflicted";
+
+    /// <summary>Nobody decided it before the project's time limit.</summary>
+    public const string Expired = "expired";
 }
 
 /// <summary>
@@ -186,6 +364,17 @@ public sealed class AuditEntry
     public string? Detail { get; set; }
     public string PrevHash { get; set; } = "";
     public string Hash { get; set; } = "";
+
+    /// <summary>
+    /// How <see cref="Hash"/> was made. 0: over the before and after JSON themselves. 1: over their SHA-256 digests, so
+    /// the JSON can later be erased (a person's data, on request) while the chain still verifies.
+    /// </summary>
+    public int Format { get; set; }
+
+    /// <summary>Set when the entry's data was erased: the digests of the JSON that was there (format 1), and when.</summary>
+    public string? BeforeDigest { get; set; }
+    public string? AfterDigest { get; set; }
+    public DateTime? ErasedAt { get; set; }
 }
 
 /// <summary>One field of a collection.</summary>
@@ -205,7 +394,15 @@ public sealed record FieldDef(
     string? Description = null,
     string? References = null,
     int? Dimensions = null,
-    string[]? EmbedFrom = null);
+    string[]? EmbedFrom = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)] bool Unique = false,
+    System.Text.Json.Nodes.JsonNode? Default = null,
+    decimal? Min = null,
+    decimal? Max = null,
+    int? MinLength = null,
+    int? MaxLength = null,
+    string? Pattern = null,
+    string? OnDelete = null);
 
 // ---------------------------------------------------------------- Agent2Agent
 
@@ -377,6 +574,15 @@ public sealed class User
     public string? PasswordHash { get; set; }
 
     public DateTime? EmailVerifiedAt { get; set; }
+
+    /// <summary>The authenticator app's secret (TOTP), encrypted. Set: sign-in with a password also needs a code.</summary>
+    public string? MfaSecretProtected { get; set; }
+
+    /// <summary>A secret being set up, until the person proves their app has it with a first code.</summary>
+    public string? MfaPendingProtected { get; set; }
+
+    public bool MfaEnabled => MfaSecretProtected is not null;
+
     public int FailedLogins { get; set; }
     public DateTime? LockedUntil { get; set; }
     public DateTime CreatedAt { get; set; }
@@ -388,6 +594,14 @@ public sealed class Organization
 {
     public string Id { get; set; } = "";
     public string Name { get; set; } = "";
+
+    /// <summary>Regions its projects may live in (comma separated); null, any. Checked when a project is made or moved.</summary>
+    public string? AllowedRegions { get; set; }
+
+    /// <summary>Limits set by the platform: projects in all, rows in each project, file bytes in each. Null, no limit.</summary>
+    public int? MaxProjects { get; set; }
+    public long? MaxRowsPerProject { get; set; }
+    public long? MaxStorageBytesPerProject { get; set; }
     public string Slug { get; set; } = "";
     public DateTime CreatedAt { get; set; }
 
@@ -401,6 +615,15 @@ public sealed class Organization
 
     /// <summary>Comma-separated email domains that sign in through this organisation's SSO.</summary>
     public string? SsoDomains { get; set; }
+
+    /// <summary>
+    /// The domains among <see cref="SsoDomains"/> the organisation has proved it controls, with a DNS TXT record. Only these
+    /// sign anyone in: otherwise anyone could claim someone else's domain and sign in as its people.
+    /// </summary>
+    public string? SsoVerifiedDomains { get; set; }
+
+    /// <summary>The value the organisation's TXT records must carry (see DomainProof).</summary>
+    public string? SsoDomainToken { get; set; }
 
     /// <summary>When true, people with those domains cannot sign in with a password.</summary>
     public bool SsoEnforced { get; set; }
@@ -629,7 +852,18 @@ public sealed class FunctionDef
     public string ProjectId { get; set; } = "";
     public string Name { get; set; } = "";
     public string? Description { get; set; }
+    /// <summary>The source as written: JavaScript, or TypeScript (see <see cref="Language"/>).</summary>
     public string Code { get; set; } = "";
+
+    /// <summary>javascript or typescript.</summary>
+    public string Language { get; set; } = "javascript";
+
+    /// <summary>For TypeScript: the JavaScript made from it when it was saved, which is what runs.</summary>
+    public string? Compiled { get; set; }
+
+    /// <summary>What runs: the code itself, or what TypeScript compiled to.</summary>
+    public string RunnableCode => Language == "typescript" ? Compiled ?? "" : Code;
+
     public bool Enabled { get; set; } = true;
 
     /// <summary>Callable without a key (a webhook from another service, say). Off: callers need a key or a session.</summary>
@@ -777,6 +1011,12 @@ public sealed class AppAuthConfig
 
     public int AccessTokenMinutes { get; set; } = 60;
 
+    /// <summary>Websites whose browser code may call this project's API (CORS), e.g. https://app.example.com. "*" for any.</summary>
+    public string AllowedOriginsJson { get; set; } = "[]";
+
+    /// <summary>What app users may do with each bucket's files (<see cref="Auth.AppBucketRule"/>), as JSON.</summary>
+    public string StorageRulesJson { get; set; } = "[]";
+
     /// <summary>OAuth and OpenID Connect providers (see AppProvider), client secrets encrypted.</summary>
     public string ProvidersJson { get; set; } = "[]";
 
@@ -798,6 +1038,9 @@ public sealed class AppUser
 
     /// <summary>What the app keeps about the user (name, avatar…), as JSON. The user can change it.</summary>
     public string MetadataJson { get; set; } = "{}";
+
+    /// <summary>What the project says about the user (team, plan, role…), for policies. Only the project sets it.</summary>
+    public string ClaimsJson { get; set; } = "{}";
 
     public DateTime CreatedAt { get; set; }
     public DateTime? LastSignInAt { get; set; }
@@ -870,4 +1113,147 @@ public sealed class ProjectPlacement
     public string? Detail { get; set; }
     public DateTime CreatedAt { get; set; }
     public DateTime UpdatedAt { get; set; }
+}
+
+/// <summary>
+/// The organisation's own log: who joined, left or changed role, who changed sign-in settings, which projects were
+/// created or deleted, and sign-ins. Kept in the control database (projects keep their own, hash-chained, logs).
+/// </summary>
+public sealed class OrgAuditEntry
+{
+    public long Id { get; set; }
+    public string OrganizationId { get; set; } = "";
+    public DateTime At { get; set; }
+    public string ActorId { get; set; } = "";
+    public string ActorName { get; set; } = "";
+    public string Action { get; set; } = "";
+
+    /// <summary>What it was done to: a person's email, a project id, a domain.</summary>
+    public string? Target { get; set; }
+
+    public string? Detail { get; set; }
+    public string? Ip { get; set; }
+}
+
+/// <summary>
+/// Where a log is streamed as it grows: a SIEM's HTTP collector (Splunk HEC, Datadog logs, anything taking NDJSON or
+/// CEF). OwnerId is the project (a project's sink, in its database) or the organisation (in the control database).
+/// </summary>
+public sealed class AuditSink
+{
+    public string Id { get; set; } = "";
+    public string OwnerId { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string Url { get; set; } = "";
+
+    /// <summary>ndjson, splunk, datadog or cef.</summary>
+    public string Format { get; set; } = "ndjson";
+
+    /// <summary>A header sent with every batch (Authorization for Splunk, DD-API-KEY for Datadog); its value encrypted.</summary>
+    public string? HeaderName { get; set; }
+    public string? HeaderValueProtected { get; set; }
+
+    /// <summary>Send each change's before and after data too. Off by default: logs often go further than the data should.</summary>
+    public bool IncludeData { get; set; }
+
+    /// <summary>The last entry sent (sequence number for a project, id for an organisation).</summary>
+    public long Cursor { get; set; }
+
+    public DateTime? LeaseUntil { get; set; }
+    public DateTime? LastSentAt { get; set; }
+    public string? LastError { get; set; }
+    public DateTime CreatedAt { get; set; }
+    public string CreatedBy { get; set; } = "";
+}
+
+/// <summary>An MCP client that registered itself (OAuth dynamic client registration). Public: it has no secret, and uses PKCE.</summary>
+public sealed class OAuthClient
+{
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string RedirectUrisJson { get; set; } = "[]";
+    public DateTime CreatedAt { get; set; }
+    public DateTime? LastUsedAt { get; set; }
+}
+
+/// <summary>
+/// A person let an MCP client use one project: the client works as an agent key made for it (listed, paused and revoked
+/// under Access like any other), with short-lived access tokens and a refresh token that changes each time it is used.
+/// </summary>
+public sealed class OAuthGrant
+{
+    public string Id { get; set; } = "";
+    public string ClientId { get; set; } = "";
+    public string UserId { get; set; } = "";
+    public string ProjectId { get; set; } = "";
+    public string KeyId { get; set; } = "";
+
+    /// <summary>Of the authorization code that made it: a code works once.</summary>
+    public string CodeHash { get; set; } = "";
+
+    public string RefreshHash { get; set; } = "";
+    public DateTime RefreshExpiresAt { get; set; }
+    public DateTime CreatedAt { get; set; }
+    public DateTime? RevokedAt { get; set; }
+}
+
+/// <summary>
+/// A write sent with an Idempotency-Key header, and the answer it got: the same key again (from the same caller, with the
+/// same request) gets the same answer, without the write happening twice. Kept for a day.
+/// </summary>
+public sealed class IdempotencyRecord
+{
+    public string ProjectId { get; set; } = "";
+    public string ActorId { get; set; } = "";
+    public string Key { get; set; } = "";
+    public string RequestHash { get; set; } = "";
+    public int Status { get; set; }
+    public string? ContentType { get; set; }
+    public string? Body { get; set; }
+    public DateTime CreatedAt { get; set; }
+    public DateTime? CompletedAt { get; set; }
+}
+
+/// <summary>A preview branch of a project, kept in the parent's database: when it was made, merged and deleted.</summary>
+public sealed class ProjectBranch
+{
+    public string ParentId { get; set; } = "";
+    public string BranchId { get; set; } = "";
+    public string Name { get; set; } = "";
+    public DateTime CreatedAt { get; set; }
+    public string CreatedBy { get; set; } = "";
+    public DateTime? MergedAt { get; set; }
+    public string? MergedBy { get; set; }
+    public DateTime? DeletedAt { get; set; }
+}
+
+/// <summary>
+/// A PostgreSQL server the region may put projects on (a dedicated server): one the operator runs or rents, registered
+/// with a login that may create databases. Projects placed there get a database (and, where allowed, a login) of their
+/// own on it. OrganizationId: only that organisation's projects may use it; null, any.
+/// </summary>
+public sealed class DatabaseServer
+{
+    public string Name { get; set; } = "";
+    public string Host { get; set; } = "";
+    public int Port { get; set; } = 5432;
+    public string AdminUsername { get; set; } = "";
+    public string AdminPasswordProtected { get; set; } = "";
+
+    /// <summary>disable, prefer or require (Npgsql's SSL modes).</summary>
+    public string SslMode { get; set; } = "prefer";
+
+    /// <summary>Where it runs, for people: self, azure, aws, gcp.</summary>
+    public string Provider { get; set; } = "self";
+
+    public string? OrganizationId { get; set; }
+    public DateTime CreatedAt { get; set; }
+}
+
+/// <summary>The region a database belongs to, written the first time a server uses it and checked every time after.</summary>
+public sealed class RegionStamp
+{
+    public int Id { get; set; } = 1;
+    public string Region { get; set; } = "";
+    public DateTime StampedAt { get; set; }
 }

@@ -12,12 +12,31 @@ namespace Anchorbase.Api.Endpoints;
 /// </summary>
 public static partial class RestQuery
 {
-    private static readonly HashSet<string> Reserved = ["limit", "offset", "order", "select", "or", "and"];
+    private static readonly HashSet<string> Reserved = ["limit", "offset", "order", "select", "or", "and", "after", "embed"];
 
     [GeneratedRegex(@"^(?<not>not\.)?(?<op>eq|neq|gt|gte|lt|lte|like|ilike|in|is)\.(?<value>.*)$", RegexOptions.Singleline)]
     private static partial Regex OperatorPattern();
 
     public sealed record Parsed(Filter? Where, IReadOnlyList<Sort> Order, int Offset, int Limit, IReadOnlyList<string>? Select, bool Ordered);
+
+    /// <summary>
+    /// For filters that guard access, where a typo must not quietly mean something else: every condition names a known
+    /// operator (<c>region=eq.nz</c>, not <c>region=nz</c>), and paging, ordering and selection are not allowed.
+    /// Returns the first problem, or null.
+    /// </summary>
+    public static string? StrictProblem(IQueryCollection q)
+    {
+        if (q.Count == 0) return "it is empty";
+        foreach (var (key, values) in q)
+        {
+            if (key is "limit" or "offset" or "order" or "select" or "after" or "embed") return $"'{key}' has no place in a row filter";
+            if (key is "or" or "and") continue;
+            foreach (var raw in values.OfType<string>())
+                if (!OperatorPattern().IsMatch(raw)) return $"'{key}={raw}' needs an operator, such as {key}=eq.{raw}";
+        }
+
+        return null;
+    }
 
     public static Parsed Parse(IQueryCollection q, int defaultLimit = 100)
     {

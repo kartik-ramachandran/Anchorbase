@@ -51,10 +51,60 @@ public static class SchemaUpgrader
             AddColumn(c, pg, "Functions", "JobTimeoutSeconds", "integer NOT NULL DEFAULT 300", "INTEGER NOT NULL DEFAULT 300");
             AddColumn(c, pg, "Functions", "Concurrency", "integer NOT NULL DEFAULT 5", "INTEGER NOT NULL DEFAULT 5");
         }),
+        new(7, "websites allowed to call a project from the browser (CORS)", (c, pg) =>
+            AddColumn(c, pg, "AppAuthConfigs", "AllowedOriginsJson", "text NOT NULL DEFAULT '[]'", "TEXT NOT NULL DEFAULT '[]'")),
+        new(8, "governance: policies, two-person approvals, change sets, expiry; key expiry, pausing and budgets", (c, pg) =>
+        {
+            AddColumn(c, pg, "Proposals", "RequiredApprovals", "integer NOT NULL DEFAULT 1", "INTEGER NOT NULL DEFAULT 1");
+            AddColumn(c, pg, "Proposals", "ApprovalsJson", "text NOT NULL DEFAULT '[]'", "TEXT NOT NULL DEFAULT '[]'");
+            AddColumn(c, pg, "Proposals", "Policy", "text NULL", "TEXT NULL");
+            AddColumn(c, pg, "Proposals", "ChangeSetId", "text NULL", "TEXT NULL");
+            AddColumn(c, pg, "Proposals", "ExpiresAt", "timestamp with time zone NULL", "TEXT NULL");
+            AddColumn(c, pg, "Proposals", "NotifiedAt", "timestamp with time zone NULL", "TEXT NULL");
+            AddColumn(c, pg, "Proposals", "RemindedAt", "timestamp with time zone NULL", "TEXT NULL");
+            AddColumn(c, pg, "ApiKeys", "ExpiresAt", "timestamp with time zone NULL", "TEXT NULL");
+            AddColumn(c, pg, "ApiKeys", "PausedAt", "timestamp with time zone NULL", "TEXT NULL");
+            AddColumn(c, pg, "ApiKeys", "PausedReason", "text NULL", "TEXT NULL");
+            AddColumn(c, pg, "ApiKeys", "WritesPerDay", "integer NULL", "INTEGER NULL");
+            AddColumn(c, pg, "ApiKeys", "LastUsedAt", "timestamp with time zone NULL", "TEXT NULL");
+            AddColumn(c, pg, "ApiKeys", "RotatedFrom", "text NULL", "TEXT NULL");
+        }),
+        new(9, "audit entries hashed over digests (erasure); quicker checks; app-user policies, claims and storage rules; TypeScript functions; preview branches", (c, pg) =>
+        {
+            AddColumn(c, pg, "AuditEntries", "Format", "integer NOT NULL DEFAULT 0", "INTEGER NOT NULL DEFAULT 0");
+            AddColumn(c, pg, "AuditEntries", "BeforeDigest", "text NULL", "TEXT NULL");
+            AddColumn(c, pg, "AuditEntries", "AfterDigest", "text NULL", "TEXT NULL");
+            AddColumn(c, pg, "AuditEntries", "ErasedAt", "timestamp with time zone NULL", "TEXT NULL");
+            AddColumn(c, pg, "Governance", "LastFullVerifiedAt", "timestamp with time zone NULL", "TEXT NULL");
+            AddColumn(c, pg, "Governance", "FullVerifyEveryDays", "integer NOT NULL DEFAULT 7", "INTEGER NOT NULL DEFAULT 7");
+            AddColumn(c, pg, "AppAuthConfigs", "StorageRulesJson", "text NOT NULL DEFAULT '[]'", "TEXT NOT NULL DEFAULT '[]'");
+            AddColumn(c, pg, "AppUsers", "ClaimsJson", "text NOT NULL DEFAULT '{}'", "TEXT NOT NULL DEFAULT '{}'");
+            AddColumn(c, pg, "Functions", "Language", "text NOT NULL DEFAULT 'javascript'", "TEXT NOT NULL DEFAULT 'javascript'");
+            AddColumn(c, pg, "Functions", "Compiled", "text NULL", "TEXT NULL");
+            AddColumn(c, pg, "Projects", "BranchOf", "text NULL", "TEXT NULL");
+            AddColumn(c, pg, "Projects", "BranchName", "text NULL", "TEXT NULL");
+            AddColumn(c, pg, "Governance", "LastBackupAt", "timestamp with time zone NULL", "TEXT NULL");
+        }),
     ];
 
     /// <summary>The global control plane (<see cref="ControlDb"/>). Its tables so far are all created from the model.</summary>
-    public static readonly Migration[] Control = [];
+    public static readonly Migration[] Control =
+    [
+        new(1, "SSO domains proved with a DNS record; studio sign-in with a second factor", (c, pg) =>
+        {
+            AddColumn(c, pg, "Organizations", "SsoVerifiedDomains", "text NULL", "TEXT NULL");
+            AddColumn(c, pg, "Organizations", "SsoDomainToken", "text NULL", "TEXT NULL");
+            AddColumn(c, pg, "Users", "MfaSecretProtected", "text NULL", "TEXT NULL");
+            AddColumn(c, pg, "Users", "MfaPendingProtected", "text NULL", "TEXT NULL");
+        }),
+        new(2, "organisations: allowed regions and quotas", (c, pg) =>
+        {
+            AddColumn(c, pg, "Organizations", "AllowedRegions", "text NULL", "TEXT NULL");
+            AddColumn(c, pg, "Organizations", "MaxProjects", "integer NULL", "INTEGER NULL");
+            AddColumn(c, pg, "Organizations", "MaxRowsPerProject", "bigint NULL", "INTEGER NULL");
+            AddColumn(c, pg, "Organizations", "MaxStorageBytesPerProject", "bigint NULL", "INTEGER NULL");
+        }),
+    ];
 
     private const long LockId = 0x416e63686f72; // "Anchor"
 

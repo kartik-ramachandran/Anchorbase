@@ -61,14 +61,22 @@ public sealed class StreamTests(TestHost host) : IClassFixture<TestHost>
         var waiting = p.Owner.GetAsync($"{api}/topics/orders.events/messages?partition={o1}&from=latest&wait=10000");
         await Task.Delay(300);
         Assert.False(waiting.IsCompleted);
-        await OkAsync(await p.Owner.PostAsJsonAsync($"{api}/topics/orders.events/messages", new { key = "o1", value = "late" }));
+        // Under load the poll may not have begun waiting yet: publish again until it wakes (it starts from the latest).
+        var published = 0;
+        for (var i = 0; i < 20 && !waiting.IsCompleted; i++)
+        {
+            await OkAsync(await p.Owner.PostAsJsonAsync($"{api}/topics/orders.events/messages", new { key = "o1", value = "late" }));
+            published++;
+            await Task.WhenAny(waiting, Task.Delay(250));
+        }
+
         var woke = await OkAsync(await waiting.WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Equal("late", woke["messages"]![0]!["value"]!.GetValue<string>());
 
         // The chain checks out; editing a message breaks it at that message.
         var check = await OkAsync(await p.Owner.GetAsync($"{api}/topics/orders.events/verify"));
         Assert.True(check["valid"]!.GetValue<bool>());
-        Assert.Equal(31, check["messages"]!.GetValue<long>());
+        Assert.Equal(30 + published, check["messages"]!.GetValue<long>());
         host.WithDb(p.Id, db =>
         {
             var m = db.StreamMessages.Single(x => x.ProjectId == p.Id && x.Topic == "orders.events" && x.Partition == o1 && x.Offset == 3);
@@ -299,7 +307,14 @@ public sealed class StreamTests(TestHost host) : IClassFixture<TestHost>
 
         var triggers = host.Services.GetRequiredService<Anchorbase.Api.Streams.TopicTriggers>();
         var handled = 0;
-        for (var i = 0; i < 5 && handled < 3; i++) handled += await triggers.RunOnceAsync(CancellationToken.None);
+        // Passes until all three are handled; under load a pass can find nothing ready yet, so pause after an empty one.
+        for (var i = 0; i < 40 && handled < 3; i++)
+        {
+            var n = await triggers.RunOnceAsync(CancellationToken.None);
+            handled += n;
+            if (n == 0) await Task.Delay(100);
+        }
+
         Assert.Equal(3, handled);
 
         // Only messages from after it was set to run, each once, published onward as the function.

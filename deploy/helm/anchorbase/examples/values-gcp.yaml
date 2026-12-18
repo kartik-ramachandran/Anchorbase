@@ -1,0 +1,52 @@
+# Google Cloud: GKE, Cloud SQL or AlloyDB for PostgreSQL, and Cloud Storage, all in the same Google Cloud region.
+#
+#   helm install anchorbase deploy/helm/anchorbase -f deploy/helm/anchorbase/examples/values-gcp.yaml
+#
+# Replace every <...>. Better still, keep the secrets out of this file: create a Secret with the same keys (by hand,
+# or from Secret Manager with External Secrets or the Secrets Store CSI driver) and set existingSecret.
+# The Cloud SQL login needs the cloudsqlsuperuser role (CREATEDB and CREATEROLE). Reach Cloud SQL on its private IP,
+# or add the Cloud SQL Auth Proxy as a sidecar and connect to 127.0.0.1.
+#
+# Anchorbase reaches Cloud Storage through its S3-compatible XML API, with HMAC keys for a service account that may
+# read and write the bucket (Cloud Storage > Settings > Interoperability).
+
+replicaCount: 2
+
+config:
+  Anchorbase__Region: australia-southeast1
+  Anchorbase__Cloud: gcp
+  Anchorbase__PublicUrl: https://anchorbase.example.com
+  Anchorbase__Blobs__Provider: s3
+  Anchorbase__Blobs__S3ServiceUrl: https://storage.googleapis.com
+  Anchorbase__Blobs__S3Bucket: <bucket>
+  # The signing region. Cloud Storage accepts auto.
+  Anchorbase__Blobs__S3Region: auto
+  Anchorbase__Proxy__Enabled: "true"
+  Anchorbase__Proxy__KnownNetworks__0: <cluster or load balancer CIDR, e.g. 10.0.0.0/8>
+
+secrets:
+  ConnectionStrings__Anchorbase: Host=<private IP>;Database=anchorbase;Username=anchorbase;Password=<password>;SSL Mode=Require
+  Anchorbase__AdminKey: <long random string>
+  Anchorbase__SigningKey: <long random string>
+  Anchorbase__Blobs__S3AccessKey: <HMAC access id>
+  Anchorbase__Blobs__S3SecretKey: <HMAC secret>
+
+ingress:
+  enabled: true
+  className: gce
+  annotations:
+    networking.gke.io/managed-certificates: anchorbase-cert
+  hosts:
+    - host: anchorbase.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+
+# GKE's load balancer closes connections after 30 seconds unless a BackendConfig says otherwise; realtime streams and
+# long polls need longer. Create a BackendConfig with timeoutSec: 3600 and healthCheck requestPath: /health, then:
+service:
+  annotations:
+    cloud.google.com/backend-config: '{"default": "anchorbase-backend"}'
+
+podDisruptionBudget:
+  enabled: true

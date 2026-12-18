@@ -66,7 +66,7 @@ Each new project gets a PostgreSQL database of its own on the region's server, n
 - **The login needs `CREATEDB`** (and `CREATEROLE` for SQL access). On Azure Flexible Server, RDS and Cloud SQL the admin login has both.
 - **Connections.** Each project's database has its own small pool (at most 10, idle connections closed after 20 seconds). With many active projects, raise `max_connections` (the compose file sets 400) or put a pooler (PgBouncer in session mode, or the cloud's own) in front.
 - **Background work** (webhooks, gold, cron, embeddings, the lake, dropped tables) runs over every project database in turn.
-- Backups of the server cover every project's database; per-project snapshots and dedicated servers per project are next ([design](design/PROJECT-DATABASES.md)).
+- Backups of the server cover every project's database; Anchorbase also takes checked backups of each project (below), and can put a project on a database server of its own.
 
 ## Several servers in one region
 
@@ -146,6 +146,67 @@ OpenAI and Azure OpenAI work too: `"Provider": "openai"` with `https://api.opena
 - **What Octa can do:** read what the person can read. A row change becomes a proposal from "Octa for <name>" in Approvals. A table, field or index becomes a card that runs as the person only once they approve it. Agent keys can't use Octa.
 - **Which model:** small local models (3B) answer simple questions and propose simple changes, but sometimes need asking twice. Claude handles longer, multi-step requests well. On Claude Opus 5.5, Opus 5, Sonnet 5.5 and Fable 5.1 or 5.2, Octa turns on Anthropic's server-side fallback, so a request a safety check declines can be answered by a fallback model.
 - **Limits:** each person gets 20 messages a minute. `MaxSteps` (default 10) caps the tool calls per answer, and `TimeoutSeconds` (default 240) caps the wait for a slow local model.
+
+## Behind a proxy: addresses, CORS and headers
+
+Put a proxy or load balancer that does TLS in front. So that rate limits, lockouts and audit entries see the real client address, tell Anchorbase which proxies to believe:
+
+```json
+"Anchorbase": { "Proxy": { "Enabled": true, "KnownNetworks": ["10.0.0.0/8"], "ForwardLimit": 1 } }
+```
+
+Without it, `X-Forwarded-For` is ignored (anyone can send one). Browsers on other websites may call a project's API only from the websites listed under **Authentication → Websites that may call this project**; the studio's own header is never allowed from elsewhere. Every response carries security headers (a content security policy on pages, `X-Content-Type-Options`, `Referrer-Policy` and frame denial), and HSTS outside development. `RequestsPerMinutePerKey` (default 6,000) limits each key or person across REST, MCP and GraphQL; `AuthRequestsPerMinute` (default 30) limits sign-in, sign-up and reset per address.
+
+Secrets the server must read back (webhook signing secrets, remote agents' credentials, Slack and Teams addresses, SIEM tokens, database server passwords) are encrypted with ASP.NET Data Protection. Keep its keys (`Anchorbase:KeysFolder`, or the control plane by default) safe and backed up: without them those secrets cannot be read.
+
+## Backups and point-in-time recovery
+
+Two layers, for two kinds of loss:
+
+- **PostgreSQL's own**, for losing the server: turn on continuous archiving (WAL) and base backups, which is point-in-time recovery of the whole server. On Azure Flexible Server, RDS and Cloud SQL this is a setting (pick the retention, often 7 to 35 days); self-hosted, use pgBackRest, WAL-G or Barman, or at least `archive_mode = on` with `archive_command` copying WAL off the machine, plus a nightly `pg_basebackup`. Rehearse a restore: a backup never restored is a hope.
+- **Anchorbase's per project**, for losing one project (deleted, damaged, or needed as it was): every `Anchorbase:Backups:EveryHours` (default 24) each project is written as one gzipped file with a manifest to `Anchorbase:Backups:Store` (`blobs`, the region's own store, by default; or `disk`, `s3`, `azure`), **read back and checked** against its audit chain, and kept for `KeepDays` (default 14; the newest is always kept). The owner sees them under **Settings → Backups**. The platform admin brings a deleted project back under its own id with `POST /v1/admin/restore`; anyone who owns a project can copy it as it was at a moment with `POST /v1/projects/{id}/restore-copy`. Keep backups in the project's region.
+
+## Database servers and organisation limits
+
+By default every project's database lives on the region's server. The platform admin can register more servers, then create projects on them:
+
+```bash
+curl -X POST $URL/v1/admin/servers -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" \
+  -d '{"name":"big-1","host":"pg-big-1.internal","port":5432,"adminUsername":"anchorbase","adminPassword":"…","sslMode":"require","provider":"azure"}'
+curl -X POST $URL/v1/projects -H "Authorization: Bearer $ADMIN_KEY" -d '{"name":"Ledger","server":"big-1"}'
+```
+
+Anchorbase signs in to a server before it keeps it, and keeps the password encrypted. A server can be kept for one organisation (`organizationId`); a server with projects on it cannot be removed. Anchorbase does not create cloud servers itself; make them with your cloud's tools or infrastructure code, in the region they serve.
+
+Each organisation can be held to limits with `PUT /v1/admin/orgs/{orgId}/limits`: `allowedRegions` (its projects can be created in, or moved to, only these), `maxProjects`, `maxRowsPerProject` and `maxStorageBytesPerProject`. Leave one out for no limit. Projects made with the admin key belong to no organisation and have no limits.
+
+Every database records the region that first used it. A server whose `Anchorbase:Region` differs refuses to start (or to open that project's database) instead of serving data from the wrong region.
+
+## Telemetry and health
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` (and, if needed, `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_SERVICE_NAME`) to send traces and metrics to any OpenTelemetry collector: Azure Monitor, Grafana, Honeycomb, Datadog. Metrics include `anchorbase.audit.entries`, `anchorbase.writes.refused` (by reason), `anchorbase.write.duration`, function runs, rate-limited requests and audit check results. `/health` says the process is up; `/health/ready` checks the databases and the file store, for a load balancer or Kubernetes readiness probe.
+
+## Audit anchors and SIEM
+
+The governance worker checks each project's audit chain every `VerifyEveryHours` (per project, under **Rules & safety**), from where the last check stopped, with a full check now and then. After a check it signs the chain's head and stores the anchor in `Anchorbase:Anchors:Store` (the region's blob store by default), and posts it to `Anchors:WebhookUrl` if set. Keep anchors somewhere the database's administrators cannot rewrite (a bucket with object lock, another organisation, a transparency log): that is what makes a rewritten history detectable. The public keys are at `/.well-known/anchorbase-anchor-keys`.
+
+Audit sinks (per project, and per organisation) are sent every `AuditForwardSeconds` (default 10). A sink that fails keeps its place and catches up when it comes back.
+
+## Kubernetes
+
+A Helm chart is in [deploy/helm/anchorbase](../deploy/helm/anchorbase): two replicas by default, probes on `/health` and `/health/ready`, a disruption budget, a non-root read-only container, settings in a ConfigMap and secrets in a Secret (or your own, with `existingSecret`), an optional Kafka listener service and ingress. See its README for values. Releases are built by `.github/workflows/release.yml` when a `v*` tag is pushed.
+
+## Upgrading to this version
+
+The first start upgrades the databases in place. Before you upgrade, know that:
+
+- **SSO domains must be proved.** An organisation's SSO now signs people in only for domains proved with a DNS TXT record (**Organisation → Single sign-on**). Until an admin proves them, people sign in with a password or an invitation.
+- **CORS is closed by default.** Browser apps on other websites need their addresses listed under **Authentication → Websites that may call this project**.
+- **Behind a proxy**, set `Anchorbase:Proxy` (above), or every request seems to come from the proxy and shares its rate limit.
+- **Approvals.** Nobody can approve their own change. A project can now require that approvers are people and used a second factor; each person turns on two-step sign-in under **Organisation → Your account**.
+- **Secrets** stored before this version are encrypted on the first start, database by database.
+- **Audit entries** written from now on are hashed over digests of their data (format 1), so they can be erased without breaking the chain; older entries verify as before.
+- **Background work** now upgrades project databases a few at a time after start, rather than all before it.
 
 ## Local development
 

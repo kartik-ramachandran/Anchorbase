@@ -67,6 +67,8 @@ public static partial class SchemaValidator
                     else if (from.Type != "string") errors.Add($"Field '{f.Name}' is embedded from '{source}', which is not a string field.");
                 }
             }
+
+            errors.AddRange(Constraints.DefinitionProblems(f));
         }
 
         return errors;
@@ -93,6 +95,7 @@ public static partial class SchemaValidator
             }
 
             if (!Matches(f, node)) errors.Add($"Field '{f.Name}' must be {Describe(f)}.");
+            else if (Constraints.ValueProblem(f, node) is { } problem) errors.Add(problem);
         }
 
         return errors;

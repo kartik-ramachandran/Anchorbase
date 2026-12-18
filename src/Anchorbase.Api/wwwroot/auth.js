@@ -53,6 +53,30 @@
   }
 
   const errorBox = () => h('div', { class: 'error', role: 'alert', 'aria-live': 'assertive' });
+
+  /** The second step of signing in, for accounts with an authenticator: six digits, then the session. */
+  function codeStep(ticket, to, intro) {
+    const code = input('code', 'text', { inputmode: 'numeric', autocomplete: 'one-time-code', pattern: '[0-9]{6}', maxlength: '6', required: true, autofocus: true });
+    const error = errorBox();
+    const submit = button('Verify');
+    const form = h('form', {
+      novalidate: true,
+      onsubmit: async (e) => {
+        e.preventDefault();
+        error.textContent = '';
+        if (!/^\d{6}$/.test(code.value.trim())) { error.textContent = 'Enter the 6-digit code from your authenticator app.'; return; }
+        busy(submit, true, 'Checking…');
+        const res = await post('/auth/mfa/login', { ticket, code: code.value.trim(), invite: params.get('invite') || undefined });
+        if (res.ok) { location.href = to; return; }
+        busy(submit, false, true);
+        error.textContent = res.data.message || 'Could not sign you in.';
+        if (res.data.error === 'mfa_expired') { setTimeout(() => location.reload(), 1500); return; }
+        code.select();
+      },
+    }, field('Code', code, 'From the authenticator app you set up for Anchorbase.'), error, submit);
+    show(h('h1', null, 'Two-step sign-in'), h('p', { class: 'sub' }, intro || 'Enter the code from your authenticator app.'), form);
+    code.focus();
+  }
   const notice = (text, kind = 'ok') => h('div', { class: `notice ${kind}`, role: 'status' }, text);
 
   function busy(button, on, label) {
@@ -123,6 +147,7 @@
         if (!email.value.trim() || !password.value) { error.textContent = 'Enter your email and password.'; return; }
         busy(submit, true, 'Signing in…');
         const res = await post('/auth/login', { email: email.value, password: password.value, invite: params.get('invite') || undefined });
+        if (res.ok && res.data.mfaRequired) { codeStep(res.data.ticket, next()); return; }
         if (res.ok) { location.href = next(); return; }
         busy(submit, false, true);
         error.textContent = res.data.message || 'Could not sign you in.';
@@ -250,6 +275,7 @@
         if (password.value !== confirm.value) { error.textContent = 'The two passwords are different.'; confirm.focus(); return; }
         busy(submit, true, 'Saving…');
         const res = await post('/auth/reset', { token, password: password.value });
+        if (res.ok && res.data.mfaRequired) { codeStep(res.data.ticket, '/app', 'Password changed. Now the code from your authenticator app.'); return; }
         if (res.ok) {
           show(h('h1', null, 'Password changed'), notice('You are signed in. Other browsers signed in to your account have been signed out.'),
             h('a', { class: 'button primary wide', href: '/app' }, 'Open the studio'));

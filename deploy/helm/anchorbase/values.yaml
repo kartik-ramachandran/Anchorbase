@@ -1,0 +1,220 @@
+# Anchorbase Helm chart.
+#
+# Anchorbase needs an external PostgreSQL 15+ server (pgvector for HNSW vector indexes). This chart does not install
+# one. Use a managed server (Azure Database for PostgreSQL Flexible Server, RDS or Aurora, Cloud SQL or AlloyDB) or
+# your own, with backups and point-in-time restore, in the same cloud region as the cluster.
+# The database login needs CREATEDB (each project gets a database of its own) and CREATEROLE (for the SQL editor and
+# the BI login). On the managed services above, the admin login has both.
+#
+# Settings are environment variables named the .NET way: a double underscore for each level, so the setting
+# Anchorbase:Blobs:Provider is Anchorbase__Blobs__Provider. Every setting in the README's Configuration table and in
+# docs/DEPLOYMENT.md works here. Put plain settings under `config` and secrets under `secrets`.
+#
+# Examples for Azure, AWS and Google Cloud are in examples/.
+
+# How many servers. Several servers share one regional database and need nothing else: writes to a project are
+# serialised in the database, realtime uses LISTEN/NOTIFY, webhooks and jobs are leased. See docs/DEPLOYMENT.md.
+replicaCount: 2
+
+image:
+  repository: ghcr.io/kartik-ramachandran/anchorbase
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Plain settings, stored in a ConfigMap and passed as environment variables. Values are passed as strings.
+config:
+  # Required. This deployment's region name, e.g. nz-north. Every project created here is pinned to it: do not change
+  # it once projects exist.
+  Anchorbase__Region: ""
+  # The public HTTPS address agents and emails use, e.g. https://anchorbase.example.com.
+  Anchorbase__PublicUrl: ""
+  # disk (needs `persistence` below), s3 (AWS S3, Google Cloud Storage, MinIO, R2) or azure.
+  Anchorbase__Blobs__Provider: disk
+  # Leave off in production: webhooks, remote agents and functions may not call private addresses.
+  Anchorbase__AllowPrivateNetworkTargets: "false"
+  # Outgoing email. Without a host, emails are written to /data/outbox and nobody receives them.
+  # Anchorbase__Smtp__Host: smtp.example.com
+  # Anchorbase__Smtp__Port: "587"
+  # Anchorbase__Smtp__From: anchorbase@example.com
+  # Anchorbase__Smtp__UseTls: "true"
+  # Believe X-Forwarded-For and X-Forwarded-Proto from the ingress controller's network.
+  # Anchorbase__Proxy__Enabled: "true"
+  # Anchorbase__Proxy__KnownNetworks__0: 10.0.0.0/8
+
+# Secret settings, stored in a Secret and passed as environment variables. Leave these empty and set
+# `existingSecret` to keep secrets out of values files (for example, a Secret made by External Secrets or the
+# Secrets Store CSI driver, with the same keys).
+secrets:
+  # Required. This region's database, e.g.
+  # Host=pg.example.com;Database=anchorbase;Username=anchorbase;Password=...;SSL Mode=Require
+  ConnectionStrings__Anchorbase: ""
+  # Only with several regions: the shared control plane.
+  # ConnectionStrings__Control: ""
+  # Required. The platform admin key (creates projects, nothing else). Long and random.
+  Anchorbase__AdminKey: ""
+  # Required. Signs file links. Long and random.
+  Anchorbase__SigningKey: ""
+  # Anchorbase__Smtp__User: ""
+  # Anchorbase__Smtp__Password: ""
+  # Anchorbase__KeysCertificatePassword: ""
+
+# The name of a Secret to use instead of `secrets`. Its keys become environment variables as they are.
+existingSecret: ""
+
+# A .pfx certificate that encrypts the Data Protection keys at rest. Name a Secret with the file under the key
+# keys.pfx; it is mounted and Anchorbase__KeysCertificatePath is set. Put the password in
+# secrets.Anchorbase__KeysCertificatePassword. Recommended in production.
+keysCertificate:
+  existingSecret: ""
+
+# Files on disk, kept at /data. Needed when Anchorbase__Blobs__Provider is disk. With more than one replica, the
+# volume must be ReadWriteMany (Azure Files, EFS, Filestore, NFS), or use s3 or azure instead.
+# When off, /data is an emptyDir: files and the email outbox are lost when a pod goes.
+persistence:
+  enabled: false
+  # Use a claim you made yourself.
+  existingClaim: ""
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 20Gi
+  annotations: {}
+
+# Scratch space at /tmp, for uploads and lake exports in progress. The root file system is read-only.
+tmp:
+  sizeLimit: 2Gi
+
+service:
+  type: ClusterIP
+  port: 80
+  annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+    # Realtime streams and long polls hold connections open. For ingress-nginx:
+    # nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    # nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    # nginx.ingress.kubernetes.io/proxy-body-size: "100m"
+  hosts:
+    - host: anchorbase.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  #  - secretName: anchorbase-tls
+  #    hosts:
+  #      - anchorbase.example.com
+
+# The Kafka protocol listener, so Kafka clients can produce and consume streams. Off by default.
+# Kafka clients connect to particular brokers, so each server needs its own node id and its own advertised address.
+# This chart runs the listener with replicaCount 1 only; it refuses to render with more.
+# Clients sign in with SASL/PLAIN (a project key as the password): use TLS anywhere but a private network.
+kafka:
+  enabled: false
+  # Required when enabled: the name clients connect to, e.g. kafka.anchorbase.example.com. Point it at the Kafka
+  # Service's address.
+  advertisedHost: ""
+  nodeId: 0
+  containerPort: 9092
+  # A Secret with a .pfx certificate under the key kafka.pfx turns on TLS (SASL_SSL). Put its password in
+  # secrets.Anchorbase__Streams__Kafka__CertificatePassword.
+  tls:
+    existingSecret: ""
+  service:
+    # A separate Service, because Kafka is plain TCP and does not go through the HTTP ingress.
+    type: LoadBalancer
+    port: 9092
+    annotations: {}
+    loadBalancerSourceRanges: []
+
+serviceAccount:
+  create: true
+  # Defaults to the release's full name.
+  name: ""
+  # For cloud identities: eks.amazonaws.com/role-arn (AWS), azure.workload.identity/client-id (Azure),
+  # iam.gke.io/gcp-service-account (Google Cloud).
+  annotations: {}
+  automountServiceAccountToken: false
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  # The .NET image's app user.
+  runAsUser: 1654
+  runAsGroup: 1654
+  fsGroup: 1654
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    # Edge functions are stopped at 256 MB each; up to 32 run at once per server.
+    memory: 2Gi
+
+# /health answers 200 once the server is up (liveness: nothing else is checked, so a database outage does not restart
+# every pod). /health/ready also checks the databases and file storage, and answers 503 while any is out of reach, so
+# traffic goes elsewhere. The first start of a new version upgrades the database, which can take a while on a large one:
+# the startup probe allows five minutes.
+startupProbe:
+  httpGet:
+    path: /health
+    port: http
+  periodSeconds: 5
+  failureThreshold: 60
+livenessProbe:
+  httpGet:
+    path: /health
+    port: http
+  periodSeconds: 15
+  timeoutSeconds: 5
+  failureThreshold: 4
+readinessProbe:
+  httpGet:
+    path: /health/ready
+    port: http
+  periodSeconds: 5
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+# Jobs are leased: if a pod stops mid-job, another server takes it up once the lease runs out.
+terminationGracePeriodSeconds: 30
+
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+
+# More environment variables, as Kubernetes env entries.
+# OpenTelemetry (traces, metrics, logs over OTLP) turns on when OTEL_EXPORTER_OTLP_ENDPOINT is set, for example:
+#   extraEnv:
+#     - name: OTEL_EXPORTER_OTLP_ENDPOINT
+#       value: http://otel-collector.observability:4317
+#     - name: OTEL_SERVICE_NAME
+#       value: anchorbase
+extraEnv: []
+# More envFrom sources (ConfigMaps or Secrets).
+extraEnvFrom: []
+extraVolumes: []
+extraVolumeMounts: []
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []

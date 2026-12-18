@@ -1,0 +1,52 @@
+# AWS: EKS, RDS or Aurora PostgreSQL, and S3, all in the same AWS region.
+#
+#   helm install anchorbase deploy/helm/anchorbase -f deploy/helm/anchorbase/examples/values-aws.yaml
+#
+# Replace every <...>. Better still, keep the secrets out of this file: create a Secret with the same keys (by hand,
+# or from Secrets Manager with External Secrets or the Secrets Store CSI driver) and set existingSecret.
+# The RDS master login is a member of rds_superuser, which gives it CREATEDB and CREATEROLE. pgvector is available
+# on RDS and Aurora.
+#
+# S3 access comes from an IAM role for the service account (IRSA) or EKS Pod Identity, so no S3 keys are set. The
+# role needs s3:GetObject, s3:PutObject, s3:DeleteObject and s3:ListBucket on the bucket.
+
+replicaCount: 2
+
+config:
+  Anchorbase__Region: ap-southeast-2
+  Anchorbase__Cloud: aws
+  Anchorbase__PublicUrl: https://anchorbase.example.com
+  Anchorbase__Blobs__Provider: s3
+  Anchorbase__Blobs__S3Bucket: <bucket>
+  Anchorbase__Blobs__S3Region: ap-southeast-2
+  Anchorbase__Proxy__Enabled: "true"
+  Anchorbase__Proxy__KnownNetworks__0: <VPC CIDR, e.g. 10.0.0.0/16>
+
+secrets:
+  ConnectionStrings__Anchorbase: Host=<instance>.<id>.ap-southeast-2.rds.amazonaws.com;Database=anchorbase;Username=anchorbase;Password=<password>;SSL Mode=Require
+  Anchorbase__AdminKey: <long random string>
+  Anchorbase__SigningKey: <long random string>
+
+serviceAccount:
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::<account id>:role/<role>
+
+ingress:
+  enabled: true
+  className: alb
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS":443}]'
+    alb.ingress.kubernetes.io/certificate-arn: arn:aws:acm:ap-southeast-2:<account id>:certificate/<id>
+    # Realtime streams and long polls hold connections open.
+    alb.ingress.kubernetes.io/load-balancer-attributes: idle_timeout.timeout_seconds=3600
+    alb.ingress.kubernetes.io/healthcheck-path: /health
+  hosts:
+    - host: anchorbase.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+
+podDisruptionBudget:
+  enabled: true

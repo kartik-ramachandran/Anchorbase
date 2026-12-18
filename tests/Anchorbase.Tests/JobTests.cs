@@ -173,7 +173,9 @@ public sealed class JobTests(TestHost host) : IClassFixture<TestHost>
 
         // Down for three hours: each missed hour runs ("each"), one run makes up for them ("once"), or none ("skip").
         var hour = new DateTime(DateTime.UtcNow.Year, DateTime.UtcNow.Month, DateTime.UtcNow.Day, DateTime.UtcNow.Hour, 0, 0, DateTimeKind.Utc);
-        foreach (var (name, missed, expected) in new[] { ("each-hour", "each", 4), ("once-hour", "once", 1), ("skip-hour", "skip", 0) })
+        // In the first few minutes of an hour, this hour's run is still on time, so "skip" runs it.
+        var onTime = DateTime.UtcNow - hour <= FunctionScheduler.Grace ? 1 : 0;
+        foreach (var (name, missed, expected) in new[] { ("each-hour", "each", 4), ("once-hour", "once", 1), ("skip-hour", "skip", onTime) })
         {
             await FunctionAsync(p, new { name, schedule = "0 * * * *", missedRuns = missed, code = "export default async () => 'ok';" });
             host.WithDb(p.Id, db =>

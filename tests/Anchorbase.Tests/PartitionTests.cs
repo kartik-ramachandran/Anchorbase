@@ -68,8 +68,8 @@ public sealed class PartitionTests(TestHost host) : IClassFixture<TestHost>
                 SELECT 'prj_small', 'notes', 's' || g, jsonb_build_object('title', 'small ' || g), 1, g, false, now(), 'x' FROM generate_series(1, 3) g
                 UNION ALL
                 SELECT 'prj_big', 'notes', 'b' || g, jsonb_build_object('title', 'big ' || g), 1, g, false, now(), 'x' FROM generate_series(1, 20) g;
-                INSERT INTO "AuditEntries" ("ProjectId", "Seq", "At", "ActorId", "ActorName", "ActorKind", "Action", "PrevHash", "Hash")
-                SELECT 'prj_small', g, now(), 'a', 'a', 'owner', 'record.created', '', '' FROM generate_series(1, 3) g;
+                INSERT INTO "AuditEntries" ("ProjectId", "Seq", "At", "ActorId", "ActorName", "ActorKind", "Action", "PrevHash", "Hash", "Format")
+                SELECT 'prj_small', g, now(), 'a', 'a', 'owner', 'record.created', '', '', 0 FROM generate_series(1, 3) g;
                 CREATE INDEX ix_small_title ON "Records" (("DataJson" ->> 'title'), "Seq") WHERE "ProjectId" = 'prj_small';
                 """, setup);
             await seed.ExecuteNonQueryAsync();
@@ -96,7 +96,7 @@ public sealed class PartitionTests(TestHost host) : IClassFixture<TestHost>
         }
         finally
         {
-            NpgsqlConnection.ClearAllPools();
+            await using (var own = new NpgsqlConnection(cs)) NpgsqlConnection.ClearPool(own); // This database's pool only.
             await using var admin = new NpgsqlConnection(cs.Replace($"Database={name}", "Database=postgres"));
             await admin.OpenAsync();
             await using var drop = new NpgsqlCommand($"DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)", admin);

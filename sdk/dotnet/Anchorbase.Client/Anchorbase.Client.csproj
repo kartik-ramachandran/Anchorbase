@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>Anchorbase.Client</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+
+    <PackageId>Anchorbase.Client</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>Anchorbase contributors</Authors>
+    <Description>Client for Anchorbase: rows with approvals, sign-in, storage, functions, jobs, streams and realtime.</Description>
+    <PackageLicenseExpression>AGPL-3.0-only</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/kartik-ramachandran/Anchorbase</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/kartik-ramachandran/Anchorbase</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>anchorbase;backend;database;agents;approvals</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+</Project>

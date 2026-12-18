@@ -20,6 +20,11 @@ public sealed class ControlDb(DbContextOptions<ControlDb> options) : DbContext(o
     public DbSet<ProjectDirectoryEntry> Directory => Set<ProjectDirectoryEntry>();
     public DbSet<KeyDirectoryEntry> KeyDirectory => Set<KeyDirectoryEntry>();
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
+    public DbSet<AnchorSigningKey> AnchorSigningKeys => Set<AnchorSigningKey>();
+    public DbSet<OrgAuditEntry> OrgAudit => Set<OrgAuditEntry>();
+    public DbSet<AuditSink> AuditSinks => Set<AuditSink>();
+    public DbSet<OAuthClient> OAuthClients => Set<OAuthClient>();
+    public DbSet<OAuthGrant> OAuthGrants => Set<OAuthGrant>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -72,6 +77,24 @@ public sealed class ControlDb(DbContextOptions<ControlDb> options) : DbContext(o
             e.ToTable("KeyDirectory");
             e.HasKey(x => x.KeyHash);
             e.HasIndex(x => x.ProjectId);
+        });
+
+        b.Entity<AnchorSigningKey>(e => e.HasKey(x => x.Id));
+        b.Entity<OrgAuditEntry>(e =>
+        {
+            e.ToTable("OrgAudit");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Id).ValueGeneratedOnAdd();
+            e.HasIndex(x => new { x.OrganizationId, x.Id });
+        });
+        b.Entity<AuditSink>(e => { e.HasKey(x => x.Id); e.HasIndex(x => x.OwnerId); });
+        b.Entity<OAuthClient>(e => e.HasKey(x => x.Id));
+        b.Entity<OAuthGrant>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.HasIndex(x => x.CodeHash).IsUnique();
+            e.HasIndex(x => x.RefreshHash).IsUnique();
+            e.HasIndex(x => x.KeyId);
         });
     }
 }

@@ -44,6 +44,8 @@ public sealed class LakeService(AnchorDb db, IBlobStore blobs, ProjectWriter wri
         new("actor_id", LakeType.String), new("actor_name", LakeType.String), new("actor_kind", LakeType.String), new("action", LakeType.String),
         new("collection", LakeType.String), new("record_id", LakeType.String), new("before_json", LakeType.String), new("after_json", LakeType.String),
         new("detail", LakeType.String), new("prev_hash", LakeType.String), new("hash", LakeType.String),
+        // Added with audit format 1 (hashes over digests, so data can be erased); parts written before have none.
+        new("format", LakeType.Long, Optional: true), new("before_digest", LakeType.String, Optional: true), new("after_digest", LakeType.String, Optional: true),
     ];
 
     // ---------------------------------------------------------------- Bronze: the audit log
@@ -83,7 +85,7 @@ public sealed class LakeService(AnchorDb db, IBlobStore blobs, ProjectWriter wri
             var rows = entries.Select(e => new object?[]
             {
                 e.ProjectId, e.Seq, e.At, Clock.Format(e.At), e.ActorId, e.ActorName, e.ActorKind, e.Action, e.Collection, e.RecordId,
-                e.BeforeJson, e.AfterJson, e.Detail, e.PrevHash, e.Hash,
+                e.BeforeJson, e.AfterJson, e.Detail, e.PrevHash, e.Hash, (long)e.Format, e.BeforeDigest, e.AfterDigest,
             }).ToList();
             var bytes = await ParquetTable.WriteAsync(AuditColumns, rows, ct, new Dictionary<string, string>
             {
@@ -170,6 +172,7 @@ public sealed class LakeService(AnchorDb db, IBlobStore blobs, ProjectWriter wri
                     ActorId = S("actor_id")!, ActorName = S("actor_name")!, ActorKind = S("actor_kind")!, Action = S("action")!,
                     Collection = S("collection"), RecordId = S("record_id"), BeforeJson = S("before_json"), AfterJson = S("after_json"),
                     Detail = S("detail"), PrevHash = S("prev_hash")!, Hash = S("hash")!,
+                    Format = cols["format"][i] is long f ? (int)f : 0, BeforeDigest = S("before_digest"), AfterDigest = S("after_digest"),
                 };
                 if (e.Seq != expected) problems.Add($"{part.File}: expected entry {expected}, found {e.Seq}.");
                 else if (e.PrevHash != prev) problems.Add($"{part.File}: entry {e.Seq} does not link to the entry before it.");

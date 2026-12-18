@@ -4,6 +4,7 @@ using Anchorbase.Api.Data;
 using Anchorbase.Api.Infrastructure;
 using Anchorbase.Api.Security;
 using Anchorbase.Api.Services;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using ModelContextProtocol.Protocol;
 
@@ -26,19 +27,40 @@ public static class AnchorMcp
         "exact entry they are built to. To find rows by meaning, use semantic_search on a table with a vector field. " +
         "Streams are Kafka-style topics of messages: list_topics shows those you can use (every table is one too, " +
         "table.<name>, carrying its changes). publish_message adds to a topic (held for approval if your grant says so); " +
-        "consume reads a topic as a consumer group and remembers where you got to, so each call returns what is new.";
+        "consume reads a topic as a consumer group and remembers where you got to, so each call returns what is new. " +
+        "query_records takes ranges and sorting (where, order) and pages (offset, limit); graphql follows references between tables. " +
+        "Changes that belong together go in one submit_changes call, decided as one. Add dryRun: true to see what would happen " +
+        "(applied, held for approval, or refused by a policy) without changing anything. If a person comments on your proposal, " +
+        "list_my_proposals shows it; answer with comment_on_proposal.";
 
     public static readonly IReadOnlyList<Tool> Tools =
     [
         Tool("list_collections", "List collections you can read, with their fields and allowed values.", true,
             """{"type":"object","properties":{}}"""),
-        Tool("query_records", "List live records in a collection, optionally filtered by exact field values.", true,
+        Tool("query_records",
+            "List live records in a collection. Filter by exact values (filter), or with ranges, lists and patterns (where, in the " +
+            "REST syntax: \"amount=gt.1000&status=in.(sent,overdue)&name=ilike.*harbour*\"), sort (order: \"amount.desc\") and page (offset, limit). " +
+            "Returns rows, hasMore, and with an order a nextCursor for the next page. To follow references between tables, use graphql.", true,
             """
             {"type":"object","properties":{
               "collection":{"type":"string"},
               "filter":{"type":"object","description":"Field name to exact value, e.g. {\"status\":\"in_review\"}."},
-              "limit":{"type":"integer","default":50}},
+              "where":{"type":"string","description":"Conditions in the REST syntax: field=op.value joined by &. Ops: eq, neq, gt, gte, lt, lte, like, ilike, in.(a,b), is.null; or=(…) for either."},
+              "order":{"type":"string","description":"Field, optionally .desc, comma separated, e.g. amount.desc,id."},
+              "offset":{"type":"integer","default":0},
+              "limit":{"type":"integer","default":50},
+              "cursor":{"type":"string","description":"nextCursor from the previous page (with an order): the next page, unaffected by rows added meanwhile."}},
              "required":["collection"]}
+            """),
+        Tool("graphql",
+            "Run a GraphQL query (or mutation) on this project: use it to follow references between tables in one call, e.g. " +
+            "invoices with their customer. Each table is <table>Collection(first, filter, orderBy) with edges { node { … } }; a reference " +
+            "field gives the row it points at. Mutations go through approval like any other change.", false,
+            """
+            {"type":"object","properties":{
+              "query":{"type":"string"},
+              "variables":{"type":"object"}},
+             "required":["query"]}
             """),
         Tool("get_record", "Get one record, now or as it stood at an earlier sequence number (asOf).", true,
             """
@@ -61,9 +83,26 @@ public static class AnchorMcp
               "id":{"type":"string","description":"Required for update and delete; optional for create."},
               "data":{"type":"object"},
               "baseVersion":{"type":"integer","description":"The version you read. Strongly recommended for update and delete."},
-              "reason":{"type":"string","description":"Why you are making this change. Shown to the person who approves it."}},
+              "reason":{"type":"string","description":"Why you are making this change. Shown to the person who approves it."},
+              "dryRun":{"type":"boolean","description":"Only say what would happen (applied, pending_approval or denied, and under which policy); change nothing."}},
              "required":["collection","operation","reason"]}
             """),
+        Tool("submit_changes",
+            "Several changes that belong together (an invoice and its lines, a move between two accounts), decided as one: if any needs " +
+            "approval, all wait for one decision; if any is refused, none happen; otherwise all apply at once. Returns status applied, " +
+            "pending_approval (with the change set id) or dry_run.", false,
+            """
+            {"type":"object","properties":{
+              "reason":{"type":"string","description":"Why, for the whole set. Shown to the person who approves it."},
+              "changes":{"type":"array","items":{"type":"object","properties":{
+                "collection":{"type":"string"},"operation":{"type":"string","enum":["create","update","delete"]},
+                "id":{"type":"string"},"data":{"type":"object"},"baseVersion":{"type":"integer"},"reason":{"type":"string"}},
+                "required":["collection","operation"]}},
+              "dryRun":{"type":"boolean"}},
+             "required":["reason","changes"]}
+            """),
+        Tool("comment_on_proposal", "Add a note to one of your proposals: answer a person's question about it, or add context. People's comments come back in list_my_proposals.", false,
+            """{"type":"object","properties":{"id":{"type":"string"},"text":{"type":"string"}},"required":["id","text"]}"""),
         Tool("list_my_proposals", "Your proposals and what happened to them.", true,
             """
             {"type":"object","properties":{"status":{"type":"string","enum":["pending","applied","rejected","conflicted"]}}}
@@ -198,19 +237,39 @@ public static class AnchorMcp
             {
                 "list_collections" => await services.GetRequiredService<AdminService>().ListCollectionsAsync(principal, projectId, ct),
 
-                "query_records" => await Readable(principal, Str(args, "collection"), c =>
-                    records.ListAsync(projectId, c, Filter(args), (int?)Long(args, "limit") ?? 50, ct)),
+                "query_records" => await Readable(principal, Str(args, "collection"), c => QueryAsync(principal, projectId, c, args, services, ct)),
+
+                "graphql" => JsonNode.Parse(await Graph.GraphApi.ExecuteToJsonAsync(
+                    new ProjectAccess((await services.GetRequiredService<AnchorDb>().Projects.AsNoTracking().SingleAsync(p => p.Id == projectId, ct)), principal),
+                    services.GetRequiredService<AnchorDb>(), services.GetRequiredService<Microsoft.Extensions.Caching.Memory.IMemoryCache>(), services,
+                    Str(args, "query"), Obj(args, "variables")?.ToJsonString(), ct))!,
 
                 "get_record" => await Readable(principal, Str(args, "collection"), async c =>
-                    (object?)await records.GetAsync(projectId, c, Str(args, "id"), Long(args, "asOf"), ct)
-                    ?? new { error = "not_found" }),
+                {
+                    var row = await records.GetAsync(projectId, c, Str(args, "id"), Long(args, "asOf"), ct);
+                    if (row is null || !await Endpoints.Api.RowVisibleAsync(services.GetRequiredService<AnchorDb>(), principal, projectId, c, row, ct))
+                        return (object)new { error = "not_found" };
+                    services.GetRequiredService<ReadLog>().Record(principal, projectId, c, "read", [row.Id]);
+                    return FieldAccess.Shape(principal, row);
+                }),
 
-                "get_record_history" => await Readable(principal, Str(args, "collection"), c =>
-                    records.HistoryAsync(projectId, c, Str(args, "id"), ct)),
+                "get_record_history" => await Readable(principal, Str(args, "collection"), async c =>
+                {
+                    var id = Str(args, "id");
+                    if (FieldAccess.RowFilter(principal, c) is not null
+                        && (await records.GetAsync(projectId, c, id, null, ct) is not { } now || !await Endpoints.Api.RowVisibleAsync(services.GetRequiredService<AnchorDb>(), principal, projectId, c, now, ct)))
+                        return (object)new { error = "not_found" };
+                    services.GetRequiredService<ReadLog>().Record(principal, projectId, c, "history", [id]);
+                    return (await records.HistoryAsync(projectId, c, id, ct)).Select(e => FieldAccess.Shape(principal, e)).ToList();
+                }),
 
                 "submit_change" => Describe(await records.SubmitAsync(principal, projectId, new ChangeRequest(
                     Str(args, "collection"), Str(args, "operation"), OptStr(args, "id"), Obj(args, "data"),
-                    Long(args, "baseVersion"), OptStr(args, "reason")), ct)),
+                    Long(args, "baseVersion"), OptStr(args, "reason"), DryRun: Bool(args, "dryRun")), ct)),
+
+                "submit_changes" => await SubmitSetAsync(principal, projectId, args, records, ct),
+
+                "comment_on_proposal" => await services.GetRequiredService<ProposalService>().CommentAsync(principal, projectId, Str(args, "id"), Str(args, "text"), ct),
 
                 "list_my_proposals" => await services.GetRequiredService<ProposalService>()
                     .ListAsync(projectId, OptStr(args, "status"), principal.KeyId, ct),
@@ -258,8 +317,68 @@ public static class AnchorMcp
             };
     }
 
+    private static async Task<object> QueryAsync(Principal principal, string projectId, string collection, IDictionary<string, JsonElement>? args, IServiceProvider services, CancellationToken ct)
+    {
+        Filter? where = null;
+        var parts = new List<Filter>();
+        foreach (var (field, value) in Filter(args)) parts.Add(new Filter.Compare(field, "eq", value));
+        IReadOnlyList<Sort> order = [new Sort(QueryService.SeqField, Descending: true)];
+        if (OptStr(args, "where") is { } w || OptStr(args, "order") is not null)
+        {
+            var query = new Dictionary<string, Microsoft.Extensions.Primitives.StringValues>(Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(OptStr(args, "where") ?? ""));
+            if (OptStr(args, "order") is { } o) query["order"] = o;
+            var parsed = Endpoints.RestQuery.Parse(new Microsoft.AspNetCore.Http.QueryCollection(query), 50);
+            if (parsed.Where is not null) parts.Add(parsed.Where);
+            if (parsed.Ordered) order = parsed.Order;
+        }
+
+        // A cursor from an earlier page continues after it (keyset paging: stable while rows are being added).
+        var ordered = OptStr(args, "order") is not null;
+        if (OptStr(args, "cursor") is { Length: > 0 } cursor)
+        {
+            var (cursorOrder, after) = Endpoints.Keyset.Decode(cursor);
+            order = cursorOrder;
+            parts.Add(after);
+            ordered = true;
+        }
+        else if (ordered)
+        {
+            order = Endpoints.Keyset.WithId(order);
+        }
+
+        if (parts.Count > 0) where = parts.Count == 1 ? parts[0] : new Filter.And(parts);
+        var page = await services.GetRequiredService<QueryService>().RunAsync(principal, projectId,
+            new RecordQuery(collection, where, order, (int?)Long(args, "offset") ?? 0, Math.Clamp((int?)Long(args, "limit") ?? 50, 1, 500)), ct);
+        var next = ordered && page.HasMore && page.Rows.Count > 0 ? Endpoints.Keyset.Encode(order, page.Rows[^1]) : null;
+        return new { rows = page.Rows, hasMore = page.HasMore, nextCursor = next };
+    }
+
+    private static async Task<object> SubmitSetAsync(Principal principal, string projectId, IDictionary<string, JsonElement>? args, RecordService records, CancellationToken ct)
+    {
+        if (args is null || !args.TryGetValue("changes", out var list) || list.ValueKind != JsonValueKind.Array)
+            throw new ApiError(422, "invalid", "'changes' is required: a list of changes.");
+        var changes = list.EnumerateArray().Select(c =>
+        {
+            var d = c.EnumerateObject().ToDictionary(x => x.Name, x => x.Value);
+            return new ChangeRequest(Str(d, "collection"), Str(d, "operation"), OptStr(d, "id"), Obj(d, "data"), Long(d, "baseVersion"), OptStr(d, "reason"));
+        }).ToList();
+        var (setId, outcomes) = await records.SubmitSetAsync(principal, projectId, OptStr(args, "reason"), changes, Bool(args, "dryRun"), ct);
+        var pending = outcomes.Any(o => o is WriteOutcome.Pending);
+        return new
+        {
+            status = outcomes.All(o => o is WriteOutcome.Preview) ? "dry_run" : pending ? "pending_approval" : "applied",
+            changeSet = pending ? setId : null,
+            results = outcomes.Select(Describe),
+            note = pending ? "A person must approve the whole set before any of it takes effect." : null,
+        };
+    }
+
+    private static bool Bool(IDictionary<string, JsonElement>? args, string key) =>
+        args is not null && args.TryGetValue(key, out var v) && (v.ValueKind == JsonValueKind.True || (v.ValueKind == JsonValueKind.String && bool.TryParse(v.GetString(), out var b) && b));
+
     private static object Describe(WriteOutcome outcome) => outcome switch
     {
+        WriteOutcome.Preview v => new { status = outcome.Status, wouldBe = v.WouldBe, policy = v.Policy, requiredApprovals = v.RequiredApprovals, message = v.Message, current = v.Current, after = v.After },
         WriteOutcome.Applied a => new { status = outcome.Status, record = a.Record },
         WriteOutcome.Pending p => new { status = outcome.Status, proposal = p.Proposal, note = "A person must approve this before it takes effect." },
         WriteOutcome.Conflict c => new { status = outcome.Status, message = c.Message, current = c.Current },

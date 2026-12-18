@@ -9,9 +9,23 @@ namespace Anchorbase.Api.Services;
 
 public sealed record KeyDto(string Id, string Name, string Kind, string Prefix, IReadOnlyList<Grant> Grants, DateTime CreatedAt, DateTime? RevokedAt)
 {
+    public DateTime? ExpiresAt { get; init; }
+    public DateTime? PausedAt { get; init; }
+    public string? PausedReason { get; init; }
+    public int? WritesPerDay { get; init; }
+    public DateTime? LastUsedAt { get; init; }
+    public string? RotatedFrom { get; init; }
+
     public static KeyDto From(ApiKey k) =>
-        new(k.Id, k.Name, k.Kind, k.Prefix, Json.Read<List<Grant>>(k.GrantsJson), k.CreatedAt, k.RevokedAt);
+        new(k.Id, k.Name, k.Kind, k.Prefix, Json.Read<List<Grant>>(k.GrantsJson), k.CreatedAt, k.RevokedAt)
+        {
+            ExpiresAt = k.ExpiresAt, PausedAt = k.PausedAt, PausedReason = k.PausedReason, WritesPerDay = k.WritesPerDay,
+            LastUsedAt = k.LastUsedAt, RotatedFrom = k.RotatedFrom,
+        };
 }
+
+/// <summary>Changes to a key: when it expires, its daily budget, its grants, its name. Null leaves a setting as it is.</summary>
+public sealed record KeyPatch(string? Name, DateTime? ExpiresAt, bool? NoExpiry, int? WritesPerDay, bool? NoBudget, List<Grant>? Grants);
 
 /// <summary>A key as created. The secret is shown this once and never stored.</summary>
 public sealed record CreatedKey(KeyDto Key, string Secret);
@@ -30,9 +44,9 @@ public sealed class AdminService(AnchorDb db, ProjectWriter writer, PackCatalog 
     /// A new project's own database, its first rows written there, and silver turned on in it. The audit entry and
     /// keys go in with the project row, in one save.
     /// </summary>
-    private async Task<Project> StartProjectAsync(Project project, Func<WriteScope, CreatedKey?> first, Action<CreatedKey?> created, CancellationToken ct)
+    private async Task<Project> StartProjectAsync(Project project, Func<WriteScope, CreatedKey?> first, Action<CreatedKey?> created, CancellationToken ct, string? server = null)
     {
-        await databases.CreateDatabaseAsync(project.Id, ct);
+        await databases.CreateDatabaseAsync(project.Id, ct, await ServerAsync(server, project.OrganizationId, ct));
         await using (var own = databases.Open(project.Id))
         {
             await Data.Partitions.EnsureAsync(own, project.Id, ct); // Its own tables, before its first row.
@@ -51,7 +65,19 @@ public sealed class AdminService(AnchorDb db, ProjectWriter writer, PackCatalog 
         return project;
     }
 
-    public async Task<(ProjectDto Project, CreatedKey OwnerKey)> CreateProjectAsync(Principal admin, string name, CancellationToken ct)
+    /// <summary>A registered database server a project may be put on (by name), checking it is open to the organisation.</summary>
+    private async Task<DatabaseServer?> ServerAsync(string? name, string? organizationId, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        await using var home = databases.OpenHome();
+        var server = await home.DatabaseServers.AsNoTracking().SingleOrDefaultAsync(x => x.Name == name.Trim(), ct)
+                     ?? throw new ApiError(422, "invalid", $"No database server '{name}' in this region.");
+        if (server.OrganizationId is { } only && only != organizationId)
+            throw new ApiError(403, "forbidden", $"The database server '{name}' is kept for another organisation.");
+        return server;
+    }
+
+    public async Task<(ProjectDto Project, CreatedKey OwnerKey)> CreateProjectAsync(Principal admin, string name, CancellationToken ct, string? server = null)
     {
         if (admin.Kind != PrincipalKind.Admin) throw new ApiError(403, "forbidden", "Only the platform admin key creates projects.");
         if (string.IsNullOrWhiteSpace(name)) throw new ApiError(422, "invalid", "A project needs a name.");
@@ -67,15 +93,15 @@ public sealed class AdminService(AnchorDb db, ProjectWriter writer, PackCatalog 
         CreatedKey? owner = null;
         await StartProjectAsync(project, scope =>
         {
-            scope.Audit(admin.Actor, "project.created", detail: $"{project.Name} in {project.Region}");
+            scope.Audit(admin.Actor, "project.created", detail: $"{project.Name} in {project.Region}" + (server is null ? "" : $", on server {server}"));
             return NewKey(scope, admin.Actor, "owner", "owner", []);
-        }, key => owner = key, ct);
+        }, key => owner = key, ct, server);
         await directory.RegisterKeysAsync(project.Id, project.Region, [Keys.Hash(owner!.Secret)], ct);
         return (ProjectDto.From(project), owner);
     }
 
     /// <summary>A project owned by an organisation. Its members open it in the studio, so no owner key is made.</summary>
-    public async Task<ProjectDto> CreateOrgProjectAsync(Actor creator, string organizationId, string name, CancellationToken ct)
+    public async Task<ProjectDto> CreateOrgProjectAsync(Actor creator, string organizationId, string name, CancellationToken ct, string? server = null)
     {
         if (string.IsNullOrWhiteSpace(name)) throw new ApiError(422, "invalid", "A project needs a name.");
         var project = new Project
@@ -89,10 +115,28 @@ public sealed class AdminService(AnchorDb db, ProjectWriter writer, PackCatalog 
         };
         await StartProjectAsync(project, scope =>
         {
-            scope.Audit(creator, "project.created", detail: $"{project.Name} in {project.Region}");
+            scope.Audit(creator, "project.created", detail: $"{project.Name} in {project.Region}" + (server is null ? "" : $", on server {server}"));
             return null;
-        }, _ => { }, ct);
+        }, _ => { }, ct, server);
         return ProjectDto.From(project);
+    }
+
+    /// <summary>A preview branch of a project: a new project in the same place, with an owner key of its own.</summary>
+    public async Task<(ProjectDto Project, CreatedKey OwnerKey)> CreateBranchProjectAsync(Actor creator, Project parent, string branchName, CancellationToken ct)
+    {
+        var project = new Project
+        {
+            Id = Ids.New("prj"), Name = $"{parent.Name} · {branchName}", Region = options.Value.Region, CreatedAt = Clock.Now(),
+            LastAuditHash = AuditChain.Genesis, OrganizationId = parent.OrganizationId, BranchOf = parent.Id, BranchName = branchName,
+        };
+        CreatedKey? owner = null;
+        await StartProjectAsync(project, scope =>
+        {
+            scope.Audit(creator, "project.created", detail: $"Branch '{branchName}' of {parent.Name} ({parent.Id})");
+            return NewKey(scope, creator, "owner", "owner", []);
+        }, key => owner = key, ct);
+        await directory.RegisterKeysAsync(project.Id, project.Region, [Keys.Hash(owner!.Secret)], ct);
+        return (ProjectDto.From(project), owner);
     }
 
     public async Task<IReadOnlyList<KeyDto>> ListKeysAsync(string projectId, CancellationToken ct) =>
@@ -115,6 +159,7 @@ public sealed class AdminService(AnchorDb db, ProjectWriter writer, PackCatalog 
             }
             else if (grants is { Count: > 0 })
             {
+                foreach (var g in grants) FieldAccess.Validate(g);
                 resolved = grants;
             }
             else
@@ -158,6 +203,89 @@ public sealed class AdminService(AnchorDb db, ProjectWriter writer, PackCatalog 
         }
 
         return dto;
+    }
+
+    /// <summary>Changes a key's expiry, budget, grants or name. Grants take effect within seconds on every server.</summary>
+    public async Task<KeyDto> UpdateKeyAsync(Principal owner, string projectId, string keyId, KeyPatch patch, CancellationToken ct)
+    {
+        if (!owner.IsOwner) throw new ApiError(403, "forbidden", "This needs an owner key or a project admin.");
+        if (patch.Grants is not null) foreach (var g in patch.Grants) FieldAccess.Validate(g);
+        string? hash = null;
+        var dto = await writer.WriteAsync(projectId, async scope =>
+        {
+            var key = await LiveKeyAsync(scope, keyId, ct);
+            hash = key.KeyHash;
+            var before = Json.Write(KeyDto.From(key));
+            if (patch.Name is { Length: > 0 } name) key.Name = name.Trim();
+            if (patch.NoExpiry == true) key.ExpiresAt = null;
+            else if (patch.ExpiresAt is { } at) key.ExpiresAt = DateTime.SpecifyKind(at.ToUniversalTime(), DateTimeKind.Utc);
+            if (patch.NoBudget == true) key.WritesPerDay = null;
+            else if (patch.WritesPerDay is { } budget) key.WritesPerDay = Math.Max(0, budget);
+            if (patch.Grants is not null)
+            {
+                if (key.Kind != "agent") throw new ApiError(422, "invalid", "Only agent keys have grants; owner keys can do everything.");
+                key.GrantsJson = Json.Write(patch.Grants);
+            }
+
+            scope.Audit(owner.Actor, "key.updated", before: before, after: Json.Write(KeyDto.From(key)), detail: $"{key.Id} ({key.Name})");
+            return KeyDto.From(key);
+        }, ct);
+        cache.Remove(KeyAuthMiddleware.CacheKey(hash!));
+        return dto;
+    }
+
+    /// <summary>Pauses a key (it is refused until resumed) or resumes it. People who approve changes may pause, as well as admins.</summary>
+    public async Task<KeyDto> PauseKeyAsync(Principal who, string projectId, string keyId, bool pause, string? reason, CancellationToken ct)
+    {
+        if (!who.IsOwner && !who.CanApprove) throw new ApiError(403, "forbidden", "Only people who approve changes can pause or resume a key.");
+        string? hash = null;
+        var dto = await writer.WriteAsync(projectId, async scope =>
+        {
+            var key = await LiveKeyAsync(scope, keyId, ct);
+            hash = key.KeyHash;
+            key.PausedAt = pause ? Clock.Now() : null;
+            key.PausedReason = pause ? (string.IsNullOrWhiteSpace(reason) ? $"Paused by {who.Name}." : reason.Trim()) : null;
+            scope.Audit(who.Actor, pause ? "key.paused" : "key.resumed", detail: $"{key.Id} ({key.Name})" + (pause ? $": {key.PausedReason}" : ""));
+            return KeyDto.From(key);
+        }, ct);
+        cache.Remove(KeyAuthMiddleware.CacheKey(hash!));
+        return dto;
+    }
+
+    /// <summary>
+    /// A new secret for the same key: same name, kind and grants. The old secret keeps working for <paramref name="graceMinutes"/>
+    /// (0: it stops at once), so an agent can be moved over without a gap.
+    /// </summary>
+    public async Task<CreatedKey> RotateKeyAsync(Principal owner, string projectId, string keyId, int graceMinutes, CancellationToken ct)
+    {
+        if (!owner.IsOwner) throw new ApiError(403, "forbidden", "This needs an owner key or a project admin.");
+        string? oldHash = null;
+        var created = await writer.WriteAsync(projectId, async scope =>
+        {
+            var old = await LiveKeyAsync(scope, keyId, ct);
+            oldHash = old.KeyHash;
+            var fresh = NewKey(scope, owner.Actor, old.Name, old.Kind, Json.Read<List<Grant>>(old.GrantsJson));
+            var row = scope.Db.ApiKeys.Local.Single(k => k.Id == fresh.Key.Id);
+            row.RotatedFrom = old.Id;
+            row.WritesPerDay = old.WritesPerDay;
+            row.ExpiresAt = old.ExpiresAt;
+            if (graceMinutes <= 0) old.RevokedAt = Clock.Now();
+            else old.ExpiresAt = Clock.Now().AddMinutes(Math.Min(graceMinutes, 7 * 24 * 60));
+            scope.Audit(owner.Actor, "key.rotated", detail: $"{old.Id} ({old.Name}) replaced by {row.Id}" + (graceMinutes > 0 ? $"; the old secret works for {graceMinutes} more minutes" : ""));
+            return fresh with { Key = KeyDto.From(row) };
+        }, ct);
+        await directory.RegisterKeysAsync(projectId, options.Value.Region, [Keys.Hash(created.Secret)], ct);
+        cache.Remove(KeyAuthMiddleware.CacheKey(oldHash!));
+        if (graceMinutes <= 0) await directory.ForgetKeyAsync(oldHash!, ct);
+        return created;
+    }
+
+    private static async Task<ApiKey> LiveKeyAsync(WriteScope scope, string keyId, CancellationToken ct)
+    {
+        var key = await scope.Db.ApiKeys.SingleOrDefaultAsync(k => k.ProjectId == scope.Project.Id && k.Id == keyId, ct)
+                  ?? throw new ApiError(404, "not_found", $"No key '{keyId}'.");
+        if (key.RevokedAt is not null) throw new ApiError(409, "revoked", "That key has been revoked.");
+        return key;
     }
 
     private static CreatedKey NewKey(WriteScope scope, Actor actor, string name, string kind, IReadOnlyList<Grant> grants)
@@ -209,7 +337,7 @@ public sealed class AdminService(AnchorDb db, ProjectWriter writer, PackCatalog 
     /// PostgreSQL this builds a partial expression index (only this table's rows) without blocking writes. Safe to
     /// repeat: asking for the same fields again returns the existing index.
     /// </summary>
-    public async Task<IndexDef> CreateIndexAsync(Principal owner, string projectId, string collection, IReadOnlyList<string>? fields, CancellationToken ct)
+    public async Task<IndexDef> CreateIndexAsync(Principal owner, string projectId, string collection, IReadOnlyList<string>? fields, CancellationToken ct, bool unique = false)
     {
         if (!owner.IsOwner) throw new ApiError(403, "forbidden", "Only a project admin can add indexes.");
         var def = await RecordService.FindCollectionAsync(db, projectId, collection, ct)
@@ -221,7 +349,22 @@ public sealed class AdminService(AnchorDb db, ProjectWriter writer, PackCatalog 
         if (wanted.FirstOrDefault(f => !known.Contains(f)) is { } unknown) throw new ApiError(422, "invalid", $"'{collection}' has no field '{unknown}'.");
 
         var existing = string.IsNullOrEmpty(def.IndexesJson) ? [] : Json.Read<List<IndexDef>>(def.IndexesJson);
-        if (existing.FirstOrDefault(i => i.Fields.SequenceEqual(wanted)) is { } same) return same;
+        if (unique && await Constraints.DuplicateAsync(db, projectId, collection, wanted.ToArray(), ct) is { } dup)
+            throw new ApiError(409, "duplicates", $"More than one row has ({string.Join(", ", wanted)}) = {dup}. Make them different before adding a unique index.");
+        if (existing.FirstOrDefault(i => i.Fields.SequenceEqual(wanted)) is { } same)
+        {
+            if (!unique || same.Unique) return same;
+            existing[existing.IndexOf(same)] = same with { Unique = true }; // Already there: now also a constraint.
+            await writer.WriteAsync(projectId, async scope =>
+            {
+                var tracked = await scope.Db.Collections.SingleAsync(c => c.ProjectId == projectId && c.Name == collection, ct);
+                tracked.IndexesJson = Json.Write(existing);
+                scope.ForgetTables();
+                scope.Audit(owner.Actor, "index.made_unique", collection, same.Name, after: Json.Write(same with { Unique = true }));
+                return true;
+            }, ct);
+            return same with { Unique = true };
+        }
 
         var name = "ix_" + Keys.Hash($"{projectId}|{collection}|{string.Join(',', wanted)}")[..20];
         var vectorFields = Json.Read<List<FieldDef>>(def.FieldsJson).Where(f => f.Type == "vector").Select(f => f.Name).ToHashSet();
@@ -250,7 +393,7 @@ public sealed class AdminService(AnchorDb db, ProjectWriter writer, PackCatalog 
                 await RunOutsideTransactionAsync(Silver.SilverService.CreateIndexSql(schema, collection, new IndexDef(name, wanted, Clock.Now()), concurrently: true), ct);
         }
 
-        var index = new IndexDef(name, wanted, Clock.Now());
+        var index = new IndexDef(name, wanted, Clock.Now(), unique);
         await writer.WriteAsync(projectId, async scope =>
         {
             var row = await scope.Db.Collections.SingleAsync(c => c.ProjectId == projectId && c.Name == collection, ct);

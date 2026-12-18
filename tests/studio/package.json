@@ -1,0 +1,12 @@
+{
+  "name": "anchorbase-studio-tests",
+  "private": true,
+  "description": "Browser tests for the Anchorbase studio.",
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-concurrency=1"
+  },
+  "devDependencies": {
+    "playwright-core": "1.57.0"
+  }
+}

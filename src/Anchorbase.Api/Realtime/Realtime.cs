@@ -16,6 +16,22 @@ public sealed class ChangeNotifier
 {
     private readonly ConcurrentDictionary<string, TaskCompletionSource> _signals = new();
 
+    // When each project last changed (here, or on another server, through the cluster bus), for background work that
+    // need not visit projects nothing has happened to.
+    private readonly ConcurrentDictionary<string, long> _lastChange = new(StringComparer.Ordinal);
+    private long _everythingAt;
+
+    /// <summary>
+    /// The projects changed since a time, or null when any may have (the link to other servers was lost meanwhile, so
+    /// changes there may have been missed).
+    /// </summary>
+    public IReadOnlyList<string>? ChangedSince(DateTime since)
+    {
+        var ticks = since.Ticks;
+        if (Interlocked.Read(ref _everythingAt) >= ticks) return null;
+        return _lastChange.Where(kv => kv.Value >= ticks).Select(kv => kv.Key).ToList();
+    }
+
     public Task Signal(string projectId) =>
         _signals.GetOrAdd(projectId, _ => new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
 
@@ -30,6 +46,7 @@ public sealed class ChangeNotifier
     /// </summary>
     public void Notify(string projectId, bool wakeAny = true)
     {
+        if (wakeAny) _lastChange[projectId] = DateTime.UtcNow.Ticks;
         if (_signals.TryRemove(projectId, out var tcs)) tcs.TrySetResult();
         if (wakeAny && _signals.TryRemove(Any, out var any)) any.TrySetResult();
     }
@@ -37,6 +54,7 @@ public sealed class ChangeNotifier
     /// <summary>Wakes every waiter: after a lost connection to other servers, any project may have changed.</summary>
     public void NotifyAll()
     {
+        Interlocked.Exchange(ref _everythingAt, DateTime.UtcNow.Ticks);
         foreach (var key in _signals.Keys.ToList())
         {
             if (_signals.TryRemove(key, out var tcs)) tcs.TrySetResult();

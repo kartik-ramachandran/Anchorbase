@@ -151,8 +151,8 @@ public sealed class SsoService(
 
         var addr = AccountService.Normalize(Claim("email") ?? Claim("preferred_username") ?? Claim("upn"));
         if (!addr.Contains('@')) throw new ApiError(400, "sso_invalid", "The identity provider did not say who you are (no email claim).");
-        if (!OrgDto.Domains(org.SsoDomains).Contains(AccountService.DomainOf(addr), StringComparer.OrdinalIgnoreCase))
-            throw new ApiError(403, "sso_domain", $"{addr} is not on one of {org.Name}'s domains.");
+        if (!OrgDto.Verified(org).Contains(AccountService.DomainOf(addr), StringComparer.OrdinalIgnoreCase))
+            throw new ApiError(403, "sso_domain", $"{addr} is not on one of {org.Name}'s verified domains.");
 
         var user = await accounts.SsoUserAsync(org, addr, Claim("name"), ct);
         return (user, pending.Next);

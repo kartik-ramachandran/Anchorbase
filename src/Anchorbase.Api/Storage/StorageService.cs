@@ -31,7 +31,7 @@ public sealed record FileDto(string Bucket, string Path, long Size, string Conte
 /// File storage. Files live in this region's blob store (disk or Azure Blob), and every upload and delete
 /// is written to the audit log with the file's SHA-256. Agents need a grant on "bucket:&lt;name&gt;".
 /// </summary>
-public sealed partial class StorageService(AnchorDb db, ProjectWriter writer, IOptions<AnchorOptions> options, IBlobStore blobs)
+public sealed partial class StorageService(AnchorDb db, ProjectWriter writer, IOptions<AnchorOptions> options, IBlobStore blobs, Services.QuotaService? quotas = null)
 {
     [GeneratedRegex("^[a-z0-9][a-z0-9-]{1,62}$")]
     private static partial Regex BucketName();
@@ -105,6 +105,13 @@ public sealed partial class StorageService(AnchorDb db, ProjectWriter writer, IO
         var b = await RequireBucketAsync(projectId, bucket, ct);
         if (!b.Public && principal?.CanRead(GrantName(bucket)) != true)
             throw new ApiError(403, "forbidden", $"This key may not read bucket '{bucket}'.");
+        // An app user held to their own folder lists only it.
+        if (!b.Public && principal is not null && Auth.AppRules.OwnFolder(principal, bucket, writing: false) is { } own)
+        {
+            if (!string.IsNullOrEmpty(prefix) && !prefix.StartsWith(own, StringComparison.Ordinal)) return [];
+            if (string.IsNullOrEmpty(prefix)) prefix = own;
+        }
+
         var q = db.Files.AsNoTracking().Where(f => f.ProjectId == projectId && f.Bucket == bucket);
         if (!string.IsNullOrEmpty(prefix)) q = q.Where(f => f.Path.StartsWith(prefix));
         return (await q.OrderBy(f => f.Path).Take(1000).ToListAsync(ct)).Select(FileDto.From).ToList();
@@ -118,6 +125,8 @@ public sealed partial class StorageService(AnchorDb db, ProjectWriter writer, IO
         var grant = GrantName(bucket);
         if (!principal.CanDo(grant, "create"))
             throw new ApiError(403, "forbidden", $"This key may not upload to '{bucket}'. It needs a write grant on '{grant}'.");
+        if (Auth.AppRules.OwnFolder(principal, bucket, writing: true) is { } own && !path.StartsWith(own, StringComparison.Ordinal))
+            throw new ApiError(403, "forbidden", $"Upload into your own folder: {own}…");
         if (principal.NeedsApproval(grant))
             throw new ApiError(403, "approval_not_supported",
                 $"File uploads cannot wait for approval yet. Give this key a grant on '{grant}' with requireApproval false, or upload as the owner.");
@@ -159,6 +168,8 @@ public sealed partial class StorageService(AnchorDb db, ProjectWriter writer, IO
                 var existing = await scope.Db.Files.SingleOrDefaultAsync(
                     f => f.ProjectId == projectId && f.Bucket == bucket && f.Path == path, ct);
                 var before = existing is null ? null : Describe(existing);
+                if (quotas is not null && size > (existing?.Size ?? 0))
+                    await quotas.CheckStorageAsync(scope.Db, projectId, size - (existing?.Size ?? 0), ct);
                 if (existing is null)
                 {
                     existing = new StoredFile { ProjectId = projectId, Bucket = bucket, Path = path };
@@ -194,6 +205,8 @@ public sealed partial class StorageService(AnchorDb db, ProjectWriter writer, IO
         var grant = GrantName(bucket);
         if (!principal.CanDo(grant, "delete"))
             throw new ApiError(403, "forbidden", $"This key may not delete from '{bucket}'.");
+        if (Auth.AppRules.OwnFolder(principal, bucket, writing: true) is { } own && !path.StartsWith(own, StringComparison.Ordinal))
+            throw new ApiError(404, "not_found", $"No file '{path}' in '{bucket}'.");
         if (principal.NeedsApproval(grant))
             throw new ApiError(403, "approval_not_supported", "File deletes cannot wait for approval yet.");
 
@@ -219,6 +232,8 @@ public sealed partial class StorageService(AnchorDb db, ProjectWriter writer, IO
         var b = await RequireBucketAsync(projectId, bucket, ct);
         if (!trusted && !b.Public && principal?.CanRead(GrantName(bucket)) != true)
             throw new ApiError(403, "forbidden", $"This key may not read bucket '{bucket}'.");
+        if (!trusted && !b.Public && principal is not null && Auth.AppRules.OwnFolder(principal, bucket, writing: false) is { } own && !path.StartsWith(own, StringComparison.Ordinal))
+            throw new ApiError(404, "not_found", $"No file '{path}' in '{bucket}'.");
         var f = await db.Files.AsNoTracking().SingleOrDefaultAsync(x => x.ProjectId == projectId && x.Bucket == bucket && x.Path == path, ct)
                 ?? throw new ApiError(404, "not_found", $"No file '{path}' in '{bucket}'.");
         var stream = await blobs.OpenReadAsync(BlobKey(projectId, f.BlobName), ct);
@@ -234,6 +249,8 @@ public sealed partial class StorageService(AnchorDb db, ProjectWriter writer, IO
         await RequireBucketAsync(projectId, bucket, ct);
         if (!principal.CanRead(GrantName(bucket)))
             throw new ApiError(403, "forbidden", $"This key may not read bucket '{bucket}'.");
+        if (Auth.AppRules.OwnFolder(principal, bucket, writing: false) is { } own && !path.StartsWith(own, StringComparison.Ordinal))
+            throw new ApiError(404, "not_found", $"No file '{path}' in '{bucket}'.");
         if (!await db.Files.AnyAsync(f => f.ProjectId == projectId && f.Bucket == bucket && f.Path == path, ct))
             throw new ApiError(404, "not_found", $"No file '{path}' in '{bucket}'.");
 

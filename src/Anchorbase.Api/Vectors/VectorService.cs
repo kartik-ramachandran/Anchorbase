@@ -42,6 +42,11 @@ public sealed class VectorService(AnchorDb db, IServiceProvider services)
         if (vectors.Count == 0) throw new ApiError(422, "no_vectors", $"'{collection}' has no vector field.");
         var field = req.Field is null ? vectors[0] : vectors.FirstOrDefault(f => f.Name == req.Field)
                     ?? throw new ApiError(422, "invalid", $"'{collection}' has no vector field '{req.Field}'.");
+        // A key held to some fields may search only by what it can see: the vector, the text it was made from, and the filters.
+        if (Security.FieldAccess.Limited(principal, collection))
+            foreach (var used in new[] { field.Name }.Concat(field.EmbedFrom ?? []).Concat(req.Filter?.Keys.AsEnumerable() ?? []))
+                if (Security.FieldAccess.SightOf(principal, collection, used) is not Security.FieldAccess.Sight.Full)
+                    throw new ApiError(403, "forbidden", $"This key may not search '{collection}' by '{used}'.");
         var metric = (req.Metric ?? "cosine").ToLowerInvariant();
         if (!Metrics.Contains(metric)) throw new ApiError(422, "invalid", "metric is cosine, l2 or inner.");
         var limit = Math.Clamp(req.Limit ?? 10, 1, 200);
@@ -61,9 +66,19 @@ public sealed class VectorService(AnchorDb db, IServiceProvider services)
         if (query.Length != field.Dimensions) throw new ApiError(422, "invalid", $"'{field.Name}' holds {field.Dimensions} numbers; the query has {query.Length}.");
 
         var project = await db.Projects.AsNoTracking().SingleAsync(p => p.Id == projectId, ct);
-        if (db.Database.IsNpgsql() && PgVectorReady && project.SilverSchema is { } schema)
-            return await SearchPgAsync(schema, def, field, fields, query, metric, limit, req.Filter, embedderName, ct);
-        return await SearchInMemoryAsync(def, field, fields, query, metric, limit, req.Filter, embedderName, ct);
+        var result = db.Database.IsNpgsql() && PgVectorReady && project.SilverSchema is { } schema
+            ? await SearchPgAsync(schema, def, field, fields, query, metric, limit, req.Filter, embedderName, ct)
+            : await SearchInMemoryAsync(def, field, fields, query, metric, limit, req.Filter, embedderName, ct);
+
+        // A key limited to some rows and fields finds only those rows, and sees only those fields.
+        if (Security.FieldAccess.Limited(principal, collection))
+            result = result with
+            {
+                Hits = result.Hits.Where(h => Security.FieldAccess.RowAllowed(principal, collection, h.Record.Id, h.Record.Data, fields))
+                    .Select(h => h with { Record = Security.FieldAccess.Shape(principal, h.Record) }).ToList(),
+            };
+        services.GetService<Services.ReadLog>()?.Record(principal, projectId, collection, "search", result.Hits.Select(h => h.Record.Id));
+        return result;
     }
 
     private async Task<SearchResult> SearchPgAsync(string schema, CollectionDef def, FieldDef field, List<FieldDef> fields, float[] query,

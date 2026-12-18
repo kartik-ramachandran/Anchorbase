@@ -32,14 +32,15 @@ It's a backend on PostgreSQL (REST, GraphQL, MCP, Agent2Agent, realtime, Kafka-s
 
 | | |
 |---|---|
-| **Approvals** | Per table, per key: an agent's change is applied, or held as a proposal with its reason until a person approves or rejects it. Agents can never approve. A proposal for a row that changed since is refused, so old proposals never overwrite newer work. |
-| **A tamper-evident audit log** | Every change, with its before, after, author and reason, in a hash chain. One click checks the chain and then every row against it, and names any field edited directly in the database. |
-| **An API agents can use** | REST (PostgREST-style filters), GraphQL, MCP for AI agents, Agent2Agent for agent-to-agent handoffs, realtime, and sync for offline clients. |
-| **A studio** | Tables and schemas, rows, approvals, audit log, storage, webhooks, imports, a SQL editor, edge functions, sign-in for your app's users, teams and SSO, regions, and an assistant (Octa). |
+| **Approvals** | Per table, per key: an agent's change is applied, or held as a proposal with its reason until a person approves or rejects it. Agents can never approve, and nobody approves their own change. A proposal for a row that changed since is refused, so old proposals never overwrite newer work. |
+| **Rules for agents** | Policies decide by what a change does (`credit_limit increases_by_pct 20` needs two people; deleting a paid invoice is refused). Changes go as one change set, can be tried first (dry run) and undone afterwards. Keys can see only some fields and rows, expire, rotate, have a daily budget, and are paused automatically if they run wild; one switch stops every agent. Everything an agent reads is logged too. |
+| **A tamper-evident audit log** | Every change, with its before, after, author and reason, in a hash chain. It is checked on a schedule, its head is signed and published outside the database, and one click checks the chain and every row against it, naming any field edited directly in the database. A person's data can be erased without breaking the chain, and the log streams to Splunk, Datadog or any SIEM. |
+| **An API agents can use** | REST (PostgREST-style filters, embedded related rows, keyset paging, idempotent retries), GraphQL, MCP for AI agents (with keys or OAuth), Agent2Agent for agent-to-agent handoffs, realtime, and sync for offline clients. SDKs for TypeScript, Python and .NET, and a CLI. |
+| **A studio** | Tables and schemas, rows, approvals (also on a phone), agent activity, rules, audit log, storage, webhooks, imports, a SQL editor, edge functions, sign-in for your app's users, teams and SSO, regions, backups and branches, a command palette (Ctrl+K) that searches everything, and an assistant (Octa). |
 | **Streams, and the Kafka protocol** | Topics with partitions, retention, replay and consumer groups. Every table is also a stream of its changes. Kafka clients connect with a project key and get its grants; an agent's messages can wait for approval like its row changes; every message is hash-chained. Several servers make one Kafka cluster. |
 | **Data layers** | *Silver*: a typed PostgreSQL copy of every table, for SQL and BI tools. *Gold*: aggregates kept up to date from the audit log. *Lake*: the audit log exported to Parquet. |
-| **The rest of a backend** | File storage (disk, S3, Azure Blob), webhooks, imports from SQL dumps, CSV or live databases, vector search, edge functions with cron, and sign-in for your own app's users with row rules. |
-| **Data residency** | Each project lives in one region, which can be on any cloud, and can move later. |
+| **The rest of a backend** | File storage (disk, S3, Azure Blob), webhooks, imports from SQL dumps, CSV or live databases, vector search, edge functions in JavaScript or TypeScript with cron and jobs, constraints (unique, defaults, checks, cascades), preview branches, checked backups, and sign-in for your own app's users with policies. |
+| **Data residency** | Each project lives in one region, which can be on any cloud, and can move later. Organisations can be held to their regions, and a database refuses a server from the wrong region. |
 
 ## Do I need to install PostgreSQL?
 
@@ -205,7 +206,7 @@ Each project publishes an agent card at `/a2a/{project}/.well-known/agent-card.j
 
 ## The API
 
-All project endpoints are under `/v1/projects/{project}`. Send `Authorization: Bearer <key>` (or `X-Api-Key`). Errors are JSON: `{ "error": "code", "message": "…" }`.
+All project endpoints are under `/v1/projects/{project}`. Send `Authorization: Bearer <key>` (or `X-Api-Key`). Errors are JSON: `{ "error": "code", "message": "…" }`. A description of the whole API is at `/openapi/v1.json`; [API notes](docs/API-NOTES.md) list where answers differ in shape.
 
 ### Keys and who can do what
 
@@ -233,7 +234,9 @@ All project endpoints are under `/v1/projects/{project}`. Send `Authorization: B
 
 Filters are PostgREST's: `?status=eq.active&credit_limit=gte.10000&order=credit_limit.desc&limit=50&offset=0&select=name,credit_limit`. Operators: `eq neq gt gte lt lte like ilike in is not`, with `or=(…)` and `and=(…)`. Send `Prefer: count=exact` for a `Content-Range` total.
 
-Several changes at once: `POST /sync/push` (each with its own outcome). Changes since a point: `GET /sync/pull?since={seq}`.
+Related rows come with `?embed=customer_id` (the row a reference points at) or `?embed=invoices.customer_id` (the rows of another table that point here). For deep paging use `?after=<cursor>` from the `Next-Cursor` header instead of `offset`. Send `Idempotency-Key: <anything unique>` with a write and a retry of it happens once. Add `"dryRun": true` to a write to see what it would do without doing it.
+
+Several changes at once: `POST /sync/push` (each with its own outcome), or `POST /changesets` to have them approved or rejected together. Changes since a point: `GET /sync/pull?since={seq}`. Undo: `POST /audit/{seq}/undo`, or `POST /undo` with an agent and a time.
 
 ### GraphQL
 
@@ -349,11 +352,13 @@ Open your server's address and sign in. Down the side:
 - **Project overview**: what's waiting, and counts.
 - **Database**: schemas as folders, tables with their fields and indexes; rows with history and as-of views; table changes; dropped tables to restore or recover.
 - **SQL editor**: highlighted SQL, tables and columns to click in, history, and a review of every change before it runs.
-- **Approvals**: agents' proposals and handoffs, with reasons; approve or reject.
+- **Approvals**: agents' proposals, change sets and handoffs, with reasons; edit, comment, approve or reject one or many, from the keyboard (`j`/`k`, `a`, `r`, `x`) or a phone.
+- **Agent activity**: what each agent read and changed. **Rules & safety**: approval policies, notifications, and the switch that stops every agent.
 - **Streams**: topics, a live message browser, publishing, the chain check, tables' change streams, and consumer groups with their lag and replay.
 - **Storage**, **Realtime**, **Agents (A2A)**, **Webhooks**, **Edge functions**, **Import data**.
 - **Authentication**: your app's users, sign-in methods and providers, row rules, and what your app needs to connect.
-- **Data layers** (silver, gold, lake), **Audit log** (with the check), **GraphQL** (an explorer), **API docs**, **Access** (keys and people), **Regions**, **Settings**, **Organisation** (members, invitations, SSO).
+- **Data layers** (silver, gold, lake), **Audit log** (the check, undo, anchors, downloads and SIEM sinks), **GraphQL** (an explorer), **API docs**, **Access** (keys and people, with field and row limits, expiry, rotation, budgets and pause), **Regions**, **Settings** (usage and limits, backups, branches), **Organisation** (members, invitations, SSO, activity log).
+- **Ctrl+K** (⌘K, or `/`) anywhere: go to a screen, or search tables and rows.
 
 ## Octa, the assistant
 
@@ -398,19 +403,30 @@ Settings come from `appsettings.json`, environment variables (`Anchorbase__Regio
 | `Anchorbase:CookieDomain` | | Share sign-in across regional hosts, e.g. `.example.com` |
 | `Anchorbase:KeysFolder`, `KeysCertificatePath`, `KeysCertificatePassword` | keys in the control plane | Where encryption keys live, and a certificate to encrypt them at rest |
 | `Anchorbase:Cloud`, `RegionClouds` | | Which cloud each region runs on, reported with residency |
+| `Anchorbase:Proxy:Enabled`, `KnownProxies`, `KnownNetworks`, `ForwardLimit` | off | Believe `X-Forwarded-For` from these proxies |
+| `Anchorbase:RequestsPerMinutePerKey` | `6000` | Requests per minute per key or person, across REST, MCP and GraphQL |
+| `Anchorbase:GovernanceWorkerSeconds` | `30` | How often approvers are told and reminded, stale proposals lapse, and scheduled audit checks run |
+| `Anchorbase:AuditForwardSeconds` | `10` | How often audit logs go out to SIEM sinks |
+| `Anchorbase:AccessLogDays` | `90` | How long agents' reads are kept |
+| `Anchorbase:Anchors:Store`, `WebhookUrl` | `blobs` | Where signed audit anchors are kept, and who else is sent each one |
+| `Anchorbase:Backups:EveryHours`, `KeepDays`, `Store` | `24`, `14`, `blobs` | Per-project backups, each read back and checked |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | | Send traces and metrics to an OpenTelemetry collector |
 
 ## Going to production
 
-- [ ] PostgreSQL 15+, managed or your own, with backups and point-in-time restore. Same cloud region as the servers.
+- [ ] PostgreSQL 15+, managed or your own, with point-in-time recovery turned on, and a restore rehearsed. Same cloud region as the servers.
 - [ ] Your own `AdminKey`, `SigningKey` and database password, from a secret store. Never the compose file's.
 - [ ] HTTPS in front (a load balancer or reverse proxy), and `PublicUrl` set to that address.
 - [ ] SMTP set, so sign-ups, invitations, resets and app sign-in emails go out.
 - [ ] Files on S3 or Azure Blob in the same region (or a backed-up disk).
 - [ ] `KeysCertificatePath`, so encryption keys are encrypted at rest.
 - [ ] `AllowPrivateNetworkTargets` left off.
-- [ ] Keep a copy of each project's latest audit hash (or its lake export) where database admins can't reach it. That is what proves the chain wasn't rebuilt.
-- [ ] Check the audit log on a schedule (`GET /audit/verify`) and alert on `valid: false`.
-- [ ] Watch `GET /health`.
+- [ ] `Anchorbase:Proxy` set for your load balancer, and the websites that may call each project listed under Authentication.
+- [ ] Audit anchors (`Anchorbase:Anchors`) kept where database admins can't reach them, such as a bucket with object lock. That is what proves the chain wasn't rebuilt.
+- [ ] Scheduled audit checks on (Rules & safety), with approvers' email, Slack or Teams set, and an alert on failed checks.
+- [ ] Backups going to the project's region, and `KeepDays` matched to your erasure promise.
+- [ ] Telemetry to your collector (`OTEL_EXPORTER_OTLP_ENDPOINT`); `/health/ready` as the readiness probe.
+- [ ] Two-step sign-in for every studio admin, and approvers required to use it.
 
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) covers clouds, several servers, several regions and moves. [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) covers rolling Anchorbase out in an organisation.
 
@@ -456,12 +472,12 @@ Streams are lighter than row writes. On the same laptop, a Kafka client produced
 
 ## Before you rely on it
 
-- **It finds changes; it doesn't prevent them.** Someone with the database password can still edit rows, and you'll know when you next run the check. Someone with full control of the database who also rebuilds every hash could hide it, unless you keep the log's latest hash somewhere they can't reach.
-- **The check reads everything,** so it takes longer as a project grows: 0.6 seconds for 3,400 rows and 3,800 log entries. Large projects haven't been measured.
+- **It finds changes; it doesn't prevent them.** Someone with the database password can still edit rows, and you'll know at the next check. Someone with full control of the database who also rebuilds every hash could hide it, unless the signed anchors are kept somewhere they can't reach.
+- **A full check reads everything,** so it takes longer as a project grows: 0.6 seconds for 3,400 rows and 3,800 log entries. Scheduled checks pick up where the last one stopped, with a full one now and then.
 - **One project's writes go in order,** through one PostgreSQL primary. Many projects spread across servers and regions; one very large project does not.
-- **The audit log keeps row data for as long as it exists.** That is what makes recovery and the check possible, and it matters if you must erase someone's data.
+- **Erasing someone's data** removes it from the rows and the log, but backups taken earlier keep it until they expire.
 - **Streams are not Kafka's scale.** Messages are rows in the project's PostgreSQL database, and that database is what keeps them safe. [Measured speed](docs/STREAMS.md#speed). No transactions, no log compaction, gzip only.
-- **Regions aren't locked to organisations yet:** any organisation can create a project in any region the deployment has.
+- **No independent security review yet.** [SECURITY.md](SECURITY.md) says how to report a problem.
 
 [All known limits](docs/FEATURES.md#known-limits).
 
@@ -475,12 +491,17 @@ Streams are lighter than row writes. On the same laptop, a Kafka client produced
 | [docs/FEATURES.md](docs/FEATURES.md) | Everything it does, the full Supabase comparison, known limits |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Running from source, the tests, the demo data |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Speed, and how to reproduce it |
+| [docs/API-NOTES.md](docs/API-NOTES.md) | Where the API's answers differ in shape, for client authors |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | What's next |
+| [sdk](sdk) | Client libraries for TypeScript, Python and .NET |
+| [tools/cli](tools/cli) | The `anchorbase` command-line tool |
 | [tools/vscode](tools/vscode) | The VS Code extension |
+| [deploy/helm](deploy/helm/anchorbase) | A Helm chart for Kubernetes |
+| [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) | Working on it, and reporting a vulnerability |
 
 ## Working on it
 
-It's .NET 10, with 105 integration tests that run on both PostgreSQL and SQLite, including real Kafka clients against the Kafka listener. [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) covers running it from source, the tests and the demo data.
+It's .NET 10, with 161 integration tests that run on both PostgreSQL and SQLite (including real Kafka clients against the Kafka listener), browser tests for the studio, and tests for each SDK and the CLI. [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) covers running it from source, the tests and the demo data.
 
 ## License
 

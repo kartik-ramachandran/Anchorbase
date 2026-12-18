@@ -12,7 +12,10 @@ namespace Anchorbase.Api.Services;
 /// <summary>A change to one field. Leave a property out to keep it as it is.</summary>
 public sealed record FieldChange(
     string? Name = null, string? Type = null, bool? Required = null, string[]? Values = null, string? Description = null,
-    string? References = null, bool? ClearValues = null, bool? ClearReferences = null, int? Dimensions = null);
+    string? References = null, bool? ClearValues = null, bool? ClearReferences = null, int? Dimensions = null,
+    bool? Unique = null, System.Text.Json.Nodes.JsonNode? Default = null, bool? ClearDefault = null,
+    decimal? Min = null, decimal? Max = null, int? MinLength = null, int? MaxLength = null, string? Pattern = null, bool? ClearChecks = null,
+    string? OnDelete = null);
 
 public sealed record TableChange(string? Name = null, string? Description = null);
 
@@ -107,6 +110,18 @@ public sealed class SchemaService(
             ? d.Database.ExecuteSqlRawAsync("""UPDATE "Records" SET "DataJson" = ("DataJson" - {2}) || jsonb_build_object({3}::text, "DataJson" -> {2}) WHERE "ProjectId" = {0} AND "Collection" = {1} AND "DataJson" -> {2} IS NOT NULL""", [project, table, from, to], ct)
             : d.Database.ExecuteSqlRawAsync("""UPDATE "Records" SET "DataJson" = json_set(json_remove("DataJson", {2}), {3}, json("DataJson" -> {2})) WHERE "ProjectId" = {0} AND "Collection" = {1} AND json_type("DataJson", {2}) IS NOT NULL""", [project, table, Path(from), Path(to)], ct));
 
+    /// <summary>The first row whose value of the field would fail its new checks, said for a person; or null.</summary>
+    private static async Task<string?> BreakingCheckAsync(AnchorDb d, string project, string table, string field, FieldDef updated, CancellationToken ct)
+    {
+        var values = Pg(d)
+            ? d.Database.SqlQueryRaw<string>("""SELECT ("DataJson" -> {2})::text AS "Value" FROM "Records" WHERE "ProjectId" = {0} AND "Collection" = {1} AND NOT "Deleted" AND "DataJson" -> {2} IS NOT NULL""", project, table, field)
+            : d.Database.SqlQueryRaw<string>("""SELECT json_quote(json_extract("DataJson", {2})) AS "Value" FROM "Records" WHERE "ProjectId" = {0} AND "Collection" = {1} AND NOT "Deleted" AND json_type("DataJson", {2}) IS NOT NULL""", project, table, Path(field));
+        await foreach (var raw in values.AsAsyncEnumerable().WithCancellation(ct))
+            if (JsonNode.Parse(raw) is { } v && Constraints.ValueProblem(updated, v) is { } problem)
+                return $"A row already breaks the new check: {problem} ({raw}). Change those rows first.";
+        return null;
+    }
+
     // ---------------------------------------------------------------- Gold tables that use a field
 
     private static IEnumerable<string> FieldsUsed(GoldDefinition g) =>
@@ -169,8 +184,16 @@ public sealed class SchemaService(
                 Description = change.Description ?? old.Description,
                 References = change.ClearReferences == true ? null : change.References ?? old.References,
                 Dimensions = change.Dimensions ?? old.Dimensions,
+                Unique = change.Unique ?? old.Unique,
+                Default = change.ClearDefault == true ? null : change.Default ?? old.Default,
+                Min = change.ClearChecks == true ? null : change.Min ?? old.Min,
+                Max = change.ClearChecks == true ? null : change.Max ?? old.Max,
+                MinLength = change.ClearChecks == true ? null : change.MinLength ?? old.MinLength,
+                MaxLength = change.ClearChecks == true ? null : change.MaxLength ?? old.MaxLength,
+                Pattern = change.ClearChecks == true ? null : change.Pattern ?? old.Pattern,
+                OnDelete = change.ClearReferences == true ? null : change.OnDelete is { } rule ? (rule == "" ? null : rule) : old.OnDelete,
             };
-            if (updated == old) return CollectionDto.From(def);
+            if (updated == old && JsonNode.DeepEquals(updated.Default, old.Default)) return CollectionDto.From(def);
             fields[at] = updated;
             Check(table, fields);
             var project = scope.Project.Id;
@@ -187,6 +210,12 @@ public sealed class SchemaService(
             if (updated.Values is { Length: > 0 } values && !(old.Values ?? []).ToHashSet().IsSubsetOf(values)
                 && await OutsideValuesAsync(scope.Db, project, table, old.Name, values, ct) is var outside and > 0)
                 throw new ApiError(409, "rows_outside", $"{outside:N0} rows have a '{old.Name}' that is not one of: {string.Join(", ", values)}.");
+            // A new constraint must already hold for the rows there.
+            if (updated.Unique && !old.Unique && await Constraints.DuplicateAsync(scope.Db, project, table, [old.Name], ct) is { } dup)
+                throw new ApiError(409, "duplicates", $"More than one row has '{old.Name}' = {dup}. Make them different before making it unique.");
+            if ((updated.Min, updated.Max, updated.MinLength, updated.MaxLength, updated.Pattern) != (old.Min, old.Max, old.MinLength, old.MaxLength, old.Pattern)
+                && await BreakingCheckAsync(scope.Db, project, table, old.Name, updated, ct) is { } breaking)
+                throw new ApiError(409, "rows_outside", breaking);
             if (updated.References is { } target && target != old.References)
             {
                 if (target != table && await RecordService.FindCollectionAsync(scope.Db, project, target, ct) is null)

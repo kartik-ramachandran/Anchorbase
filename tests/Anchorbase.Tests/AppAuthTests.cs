@@ -61,6 +61,10 @@ public sealed class AppAuthTests(TestHost host) : IClassFixture<TestHost>
         var asBob = As(host, bob["accessToken"]!.GetValue<string>());
         var aliceId = alice["user"]!["id"]!.GetValue<string>();
 
+        // A token on a route with no project in it must not make the server think sign-in is off for the project.
+        await asAlice.GetAsync("/v1/me");
+        Assert.Equal(HttpStatusCode.OK, (await asBob.GetAsync($"{api}/collections/notes/records")).StatusCode);
+
         // A new row is stamped with its owner; nobody can hand a row to someone else.
         Assert.Equal(HttpStatusCode.Forbidden, (await asAlice.PostAsJsonAsync($"{api}/collections/notes/records", new { id = "x", data = new { title = "sneaky", owner_id = "someone" } })).StatusCode);
         (await asAlice.PostAsJsonAsync($"{api}/collections/notes/records", new { id = "a1", data = new { title = "Alice's" } })).EnsureSuccessStatusCode();

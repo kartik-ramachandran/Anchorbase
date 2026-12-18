@@ -12,7 +12,7 @@ namespace Anchorbase.Api.Services;
 /// sync push, MCP or an approved proposal: check the grant, check the schema and base version, then
 /// either apply it with an audit entry or park it as a proposal for a person to decide.
 /// </summary>
-public sealed class RecordService(AnchorDb db, ProjectWriter writer)
+public sealed class RecordService(AnchorDb db, ProjectWriter writer, KeyMeter? meter = null, Notifier? notifier = null, QuotaService? quotas = null)
 {
     public Task<WriteOutcome> SubmitAsync(Principal principal, string projectId, ChangeRequest req, CancellationToken ct)
     {
@@ -33,12 +33,9 @@ public sealed class RecordService(AnchorDb db, ProjectWriter writer)
             // Check the change before parking it, so a person never reviews something that cannot apply.
             var (plan, error) = await PlanAsync(scope, collection, req, ct);
             if (error is not null) return error;
-            Auth.AppRules.CheckExisting(principal, req, plan!.Existing is { Deleted: false } live ? live.DataJson : null);
-
-            if (principal.NeedsApproval(req.Collection))
-                return Propose(scope, principal, req, plan!);
-
-            return Apply(scope, principal.Actor, collection, req.Operation, plan!, via: null);
+            Auth.AppRules.CheckExisting(principal, req, plan!.Existing is { Deleted: false } live ? live.DataJson : null, scope.FieldsOf(collection));
+            Auth.AppRules.CheckFinal(principal, req, plan.RecordId, plan.FinalData, scope.FieldsOf(collection));
+            return await DecideAsync(scope, principal, collection, req, plan!, ct);
         }, ct);
     }
 
@@ -76,10 +73,11 @@ public sealed class RecordService(AnchorDb db, ProjectWriter writer)
                 var (plan, error) = await PlanAsync(scope, collection, req, ct);
                 // Throwing undoes every change made so far in this write: nothing is saved.
                 if (error is not null) throw ErrorFor(error, i);
-                Auth.AppRules.CheckExisting(principal, req, plan!.Existing is { Deleted: false } live ? live.DataJson : null);
-                outcomes.Add(principal.NeedsApproval(req.Collection)
-                    ? Propose(scope, principal, req, plan!)
-                    : Apply(scope, principal.Actor, collection, req.Operation, plan!, via: null));
+                Auth.AppRules.CheckExisting(principal, req, plan!.Existing is { Deleted: false } live ? live.DataJson : null, scope.FieldsOf(collection));
+                Auth.AppRules.CheckFinal(principal, req, plan.RecordId, plan.FinalData, scope.FieldsOf(collection));
+                var outcome = await DecideAsync(scope, principal, collection, req, plan!, ct);
+                if (outcome is WriteOutcome.Forbidden denied) throw ErrorFor(denied, i);
+                outcomes.Add(outcome);
             }
 
             return (IReadOnlyList<WriteOutcome>)outcomes;
@@ -147,13 +145,19 @@ public sealed class RecordService(AnchorDb db, ProjectWriter writer)
                     var (plan, error) = await PlanAsync(scope, collection, req, ct);
                     if (error is null)
                     {
-                        try { Auth.AppRules.CheckExisting(principal, req, plan!.Existing is { Deleted: false } live ? live.DataJson : null); }
-                        catch (ApiError e) { results.Add(new WriteOutcome.NotFound(e.Message)); continue; }
+                        try
+                        {
+                            Auth.AppRules.CheckExisting(principal, req, plan!.Existing is { Deleted: false } live ? live.DataJson : null, scope.FieldsOf(collection));
+                            Auth.AppRules.CheckFinal(principal, req, plan.RecordId, plan.FinalData, scope.FieldsOf(collection));
+                        }
+                        catch (ApiError e)
+                        {
+                            results.Add(e.Status == 404 ? new WriteOutcome.NotFound(e.Message) : new WriteOutcome.Forbidden(e.Message));
+                            continue;
+                        }
                     }
 
-                    results.Add(error ?? (principal.NeedsApproval(req.Collection)
-                        ? Propose(scope, principal, req, plan!)
-                        : Apply(scope, principal.Actor, collection, req.Operation, plan!, via: null)));
+                    results.Add(error ?? await DecideAsync(scope, principal, collection, req, plan!, ct));
                 }
 
                 return (IReadOnlyList<WriteOutcome>)results;
@@ -162,6 +166,80 @@ public sealed class RecordService(AnchorDb db, ProjectWriter writer)
         }
 
         return outcomes;
+    }
+
+    /// <summary>
+    /// A change set: several changes, maybe across tables, that only make sense together (an invoice and its lines, a
+    /// transfer between two accounts). They are decided as one: if any needs approval, all are held as one set that a
+    /// person approves or rejects whole (with the most approvals any of them needs); if any is refused, none happen;
+    /// otherwise all apply in one transaction.
+    /// </summary>
+    public async Task<(string SetId, IReadOnlyList<WriteOutcome> Outcomes)> SubmitSetAsync(
+        Principal principal, string projectId, string? reason, IReadOnlyList<ChangeRequest> changes, bool dryRun, CancellationToken ct)
+    {
+        if (changes.Count == 0) throw new ApiError(422, "invalid", "A change set needs at least one change.");
+        if (changes.Count > 100) throw new ApiError(413, "too_many", "A change set holds at most 100 changes.");
+        var setId = Ids.New("set");
+        var normalized = new List<ChangeRequest>(changes.Count);
+        for (var i = 0; i < changes.Count; i++)
+        {
+            var op = changes[i].Operation.ToLowerInvariant();
+            if (op is not ("create" or "update" or "delete")) throw new ApiError(422, "invalid", $"Change {i + 1}: operation must be create, update or delete.");
+            if (!principal.CanDo(changes[i].Collection, op))
+                throw new ApiError(403, "forbidden", $"Change {i + 1}: this key may not {op} rows in '{changes[i].Collection}'.");
+            normalized.Add(Auth.AppRules.Prepare(principal, changes[i] with { Operation = op, Reason = changes[i].Reason ?? reason, ChangeSetId = setId, DryRun = false }));
+        }
+
+        var twice = normalized.Where(c => c.RecordId is not null).GroupBy(c => (c.Collection, c.RecordId)).FirstOrDefault(g => g.Count() > 1);
+        if (twice is not null) throw new ApiError(422, "invalid", $"Row '{twice.Key.RecordId}' appears more than once in one change set.");
+
+        var outcomes = await writer.WriteAsync(projectId, async scope =>
+        {
+            var gov = await scope.GovernanceAsync(ct);
+            var planned = new List<(ChangeRequest Req, CollectionDef Table, Plan Plan, WriteDecision Decision)>();
+            for (var i = 0; i < normalized.Count; i++)
+            {
+                var req = normalized[i];
+                var table = await scope.TableAsync(req.Collection, ct) ?? throw new ApiError(404, "not_found", $"Change {i + 1}: no table '{req.Collection}'.");
+                var (plan, error) = await PlanAsync(scope, table, req, ct);
+                if (error is not null) throw ErrorFor(error, i);
+                var existing = plan!.Existing is { Deleted: false } live ? JsonNode.Parse(live.DataJson!) as JsonObject : null;
+                Auth.AppRules.CheckExisting(principal, req, existing?.ToJsonString(), scope.FieldsOf(table));
+                Auth.AppRules.CheckFinal(principal, req, plan.RecordId, plan.FinalData, scope.FieldsOf(table));
+                if (FieldAccess.WriteProblem(principal, req, plan.RecordId, existing, plan.FinalData, scope.FieldsOf(table)) is { } problem)
+                    throw new ApiError(403, "forbidden", $"Change {i + 1}: {problem}");
+                var decision = Governance.Decide(gov, principal, req, existing, plan.FinalData);
+                if (decision.Mode == "deny") throw new ApiError(403, "forbidden", $"Change {i + 1}: {decision.Message}");
+                planned.Add((req, table, plan, decision));
+            }
+
+            var held = planned.Where(p => p.Decision.Mode == "propose").ToList();
+            var setDecision = held.Count == 0 ? WriteDecision.Apply
+                : WriteDecision.Propose(held.Max(p => p.Decision.RequiredApprovals), string.Join(", ", held.Select(p => p.Decision.Policy).OfType<string>().Distinct()) is { Length: > 0 } names ? names : null);
+            if (dryRun)
+            {
+                return (IReadOnlyList<WriteOutcome>)planned.Select(p => (WriteOutcome)new WriteOutcome.Preview(
+                    held.Count > 0 ? "pending_approval" : "applied", setDecision.Policy, held.Count > 0 ? setDecision.RequiredApprovals : 0, null,
+                    p.Plan.Existing is { Deleted: false } row ? FieldAccess.Shape(principal, RecordDto.From(row)) : null,
+                    FieldAccess.Shape(principal, p.Req.Collection, p.Plan.FinalData))).ToList();
+            }
+
+            if (held.Count == 0 && quotas is not null && planned.Count(p => p.Plan.Existing is not { Deleted: false }) is > 0 and var adding)
+                await quotas.CheckRowsAsync(scope.Db, scope.Project.Id, adding, ct);
+            var list = new List<WriteOutcome>();
+            foreach (var p in planned)
+            {
+                if (principal.IsAgent && await MeterAsync(scope, principal, gov, ct) is WriteOutcome.Forbidden stopped)
+                    throw new ApiError(403, "forbidden", stopped.Message);
+                list.Add(held.Count > 0
+                    ? Propose(scope, principal, p.Req, p.Plan, setDecision, gov)
+                    : Apply(scope, principal.Actor, p.Table, p.Req.Operation, p.Plan, via: p.Req.Reason));
+            }
+
+            if (held.Count > 0) scope.Audit(principal.Actor, "changeset.proposed", detail: $"{setId}: {list.Count} changes" + (reason is null ? "" : $" ({reason})"));
+            return list;
+        }, ct);
+        return (setId, outcomes);
     }
 
     private static ApiError ErrorFor(WriteOutcome outcome, int index) => outcome switch
@@ -173,20 +251,27 @@ public sealed class RecordService(AnchorDb db, ProjectWriter writer)
         _ => new ApiError(500, "error", $"Change {index + 1} could not be applied."),
     };
 
-    internal sealed record Plan(string RecordId, RecordRow? Existing, JsonObject? FinalData);
+    /// <summary>A change worked out. Follow: the changes a delete brings with it (cascades, fields set to null).</summary>
+    internal sealed record Plan(string RecordId, RecordRow? Existing, JsonObject? FinalData)
+    {
+        public List<(CollectionDef Table, string Operation, Plan Plan, string Via)>? Follow { get; init; }
+    }
 
     internal static async Task<(Plan? Plan, WriteOutcome? Error)> PlanAsync(
-        WriteScope scope, CollectionDef collection, ChangeRequest req, CancellationToken ct, bool checkReferences = true)
+        WriteScope scope, CollectionDef collection, ChangeRequest req, CancellationToken ct, bool checkReferences = true, int depth = 0)
     {
         var id = req.RecordId;
+        var generated = false;
         if (string.IsNullOrWhiteSpace(id))
         {
             if (req.Operation != "create") return (null, new WriteOutcome.Invalid(["A record id is required."]));
             id = Guid.NewGuid().ToString();
+            generated = true;
         }
 
-        var existing = scope.TryGetPrefetched(collection.Name, id, out var prefetched)
-            ? prefetched
+        // A row with an id made just now cannot be there already: no need to look.
+        var existing = generated ? null
+            : scope.TryGetPrefetched(collection.Name, id, out var prefetched) ? prefetched
             : await scope.Db.Records.SingleOrDefaultAsync(r => r.ProjectId == scope.Project.Id && r.Collection == collection.Name && r.Id == id, ct);
         var live = existing is { Deleted: false } ? existing : null;
 
@@ -197,7 +282,7 @@ public sealed class RecordService(AnchorDb db, ProjectWriter writer)
                 if (live is not null)
                     return (null, new WriteOutcome.Conflict($"Record '{id}' already exists.", RecordDto.From(live)));
                 if (req.Data is null) return (null, new WriteOutcome.Invalid(["Data is required to create a record."]));
-                final = req.Data; // Nothing changes it after this, so no copy is needed.
+                final = Constraints.WithDefaults(scope.FieldsOf(collection), req.Data); // A copy only when defaults fill something in.
                 break;
 
             case "update":
@@ -240,6 +325,31 @@ public sealed class RecordService(AnchorDb db, ProjectWriter writer)
                             r => r.ProjectId == scope.Project.Id && r.Collection == f.References && r.Id == target && !r.Deleted, ct);
                     if (!exists) return (null, new WriteOutcome.Invalid([$"Field '{f.Name}' points at {f.References} '{target}', which does not exist."]));
                 }
+            }
+
+            // Unique fields and unique indexes, as things stand in this write.
+            var before = live?.DataJson is { } b && req.Operation != "create" ? JsonNode.Parse(b) as JsonObject : null;
+            if (await Constraints.UniqueProblemAsync(scope, collection, fields, id, before, final, ct) is { } clash)
+                return (null, new WriteOutcome.Conflict(clash, null));
+        }
+        else
+        {
+            // Deleting a row others point at: each referencing field's rule decides (restrict, cascade, set null).
+            if (depth > 20) return (null, new WriteOutcome.Invalid(["Deleting this would cascade more than 20 tables deep."]));
+            var (follow, refused) = await Constraints.OnDeleteAsync(scope, collection, id, ct);
+            if (refused is not null) return (null, new WriteOutcome.Conflict(refused, null));
+            if (follow.Count > 0)
+            {
+                var plans = new List<(CollectionDef, string, Plan, string)>();
+                foreach (var (table, child) in follow)
+                {
+                    var (p, error) = await PlanAsync(scope, table, child, ct, checkReferences: false, depth + 1);
+                    if (error is WriteOutcome.NotFound) continue; // Already going, through another path.
+                    if (error is not null) return (null, error);
+                    plans.Add((table, child.Operation, p!, child.Reason!));
+                }
+
+                return (new Plan(id, existing, final) { Follow = plans }, null);
             }
         }
 
@@ -290,12 +400,78 @@ public sealed class RecordService(AnchorDb db, ProjectWriter writer)
         existing.UpdatedBy = actor.Name;
         Silver.SilverService.OnRowChanged(scope, table, existing, plan.FinalData);
 
+        // What a delete brings with it: rows that cascade, and references set to null. Each is a change of its own in the log.
+        foreach (var (followTable, followOp, followPlan, why) in plan.Follow ?? [])
+            Apply(scope, actor, followTable, followOp, followPlan, why);
+
         // The data just written, as it is: no need to parse it back out of the row.
         var dto = new RecordDto(existing.Id, existing.Collection, existing.Version, existing.Seq, existing.Deleted, plan.FinalData, existing.UpdatedAt, existing.UpdatedBy);
         return new WriteOutcome.Applied(dto, created && operation == "create");
     }
 
-    private static WriteOutcome.Pending Propose(WriteScope scope, Principal agent, ChangeRequest req, Plan plan)
+    /// <summary>
+    /// The one place a checked change is decided: the key's field and row limits, then the project's approval policies
+    /// (else the grant), then, for agents, their daily budget and a sudden burst. A dry run stops before anything is saved.
+    /// </summary>
+    private async Task<WriteOutcome> DecideAsync(WriteScope scope, Principal principal, CollectionDef collection, ChangeRequest req, Plan plan, CancellationToken ct)
+    {
+        var existing = plan.Existing is { Deleted: false } live ? JsonNode.Parse(live.DataJson!) as JsonObject : null;
+        if (FieldAccess.WriteProblem(principal, req, plan.RecordId, existing, plan.FinalData, scope.FieldsOf(collection)) is { } problem)
+        {
+            Infrastructure.Telemetry.Refused.Add(1, new KeyValuePair<string, object?>("reason", "grant"));
+            return new WriteOutcome.Forbidden(problem);
+        }
+
+        var gov = await scope.GovernanceAsync(ct);
+        var decision = Governance.Decide(gov, principal, req, existing, plan.FinalData);
+        if (req.DryRun)
+        {
+            var current = plan.Existing is { Deleted: false } row ? FieldAccess.Shape(principal, RecordDto.From(row)) : null;
+            var wouldBe = decision.Mode switch { "deny" => "denied", "propose" => "pending_approval", _ => "applied" };
+            return new WriteOutcome.Preview(wouldBe, decision.Policy, decision.Mode == "propose" ? decision.RequiredApprovals : 0,
+                decision.Message, current, FieldAccess.Shape(principal, req.Collection, plan.FinalData));
+        }
+
+        if (decision.Mode == "deny")
+        {
+            Infrastructure.Telemetry.Refused.Add(1, new KeyValuePair<string, object?>("reason", "policy"));
+            return new WriteOutcome.Forbidden(decision.Message!);
+        }
+        if (principal.IsAgent && await MeterAsync(scope, principal, gov, ct) is { } stopped) return stopped;
+        if (decision.Mode != "propose" && plan.Existing is not { Deleted: false } && quotas is not null)
+            await quotas.CheckRowsAsync(scope.Db, scope.Project.Id, 1, ct);
+        return decision.Mode == "propose"
+            ? Propose(scope, principal, req, plan, decision, gov)
+            : Apply(scope, principal.Actor, collection, req.Operation, plan, via: decision.Policy is null ? req.Reason
+                : req.Reason is null ? $"Let through by the policy '{decision.Policy}'" : $"{req.Reason} (let through by the policy '{decision.Policy}')");
+    }
+
+    /// <summary>An agent's daily budget, and the brake on a sudden burst: a key far over its usual rate is paused at once.</summary>
+    private async Task<WriteOutcome?> MeterAsync(WriteScope scope, Principal principal, ProjectGovernance gov, CancellationToken ct)
+    {
+        if (meter is null) return null;
+        var key = await scope.Db.ApiKeys.SingleOrDefaultAsync(k => k.Id == principal.KeyId && k.ProjectId == scope.Project.Id, ct);
+        if (key is null) return null;
+        var (minute, today) = await meter.CountAsync(scope.Db, scope.Project.Id, key.Id, ct);
+        if (gov.PauseAgentAbovePerMinute > 0 && minute > gov.PauseAgentAbovePerMinute)
+        {
+            key.PausedAt = Clock.Now();
+            key.PausedReason = $"Paused automatically: more than {gov.PauseAgentAbovePerMinute} changes in a minute.";
+            scope.Audit(new Actor("anchorbase", "Anchorbase", "system"), "key.paused", detail: $"{key.Name}: {key.PausedReason}");
+            notifier?.Enqueue(scope.Project.Id, $"Agent '{key.Name}' was paused", $"{key.PausedReason} Nothing more it asks for will apply until someone resumes it under Access.", "keys");
+            Infrastructure.Telemetry.Refused.Add(1, new KeyValuePair<string, object?>("reason", "paused"));
+            return new WriteOutcome.Forbidden($"This key has been paused: {key.PausedReason}");
+        }
+
+        if (key.WritesPerDay is { } budget && today > budget)
+        {
+            Infrastructure.Telemetry.Refused.Add(1, new KeyValuePair<string, object?>("reason", "budget"));
+            return new WriteOutcome.Forbidden($"This key has used its budget of {budget} changes today. It starts again tomorrow (UTC), or a person can raise it.");
+        }
+        return null;
+    }
+
+    private static WriteOutcome.Pending Propose(WriteScope scope, Principal agent, ChangeRequest req, Plan plan, WriteDecision? decision = null, ProjectGovernance? gov = null)
     {
         var proposal = new Proposal
         {
@@ -312,11 +488,38 @@ public sealed class RecordService(AnchorDb db, ProjectWriter writer)
             ProposedByName = agent.Name,
             Status = ProposalStatus.Pending,
             CreatedAt = Clock.Now(),
+            RequiredApprovals = decision?.RequiredApprovals ?? 1,
+            Policy = decision?.Policy,
+            ChangeSetId = req.ChangeSetId,
+            ExpiresAt = gov is { ProposalLifetimeHours: > 0 } ? Clock.Now().AddHours(gov.ProposalLifetimeHours) : null,
         };
         scope.Db.Proposals.Add(proposal);
         scope.Audit(agent.Actor, "proposal.created", req.Collection, plan.RecordId,
-            after: proposal.DataJson, detail: $"{proposal.Id}: {req.Operation}" + (req.Reason is null ? "" : $" ({req.Reason})"));
+            after: proposal.DataJson, detail: $"{proposal.Id}: {req.Operation}" + (req.Reason is null ? "" : $" ({req.Reason})")
+                + (proposal.Policy is null ? "" : $"; held by the policy '{proposal.Policy}'") + (proposal.RequiredApprovals > 1 ? $"; needs {proposal.RequiredApprovals} approvals" : ""));
         return new WriteOutcome.Pending(ProposalDto.From(proposal));
+    }
+
+    /// <summary>
+    /// The fields among <paramref name="fields"/> whose value now differs from what they were at <paramref name="baseVersion"/>,
+    /// read from the audit log (a row's version is the number of changes recorded for it). Null when that version cannot be
+    /// found, or the row is gone: then nobody can say the change still applies.
+    /// </summary>
+    internal static async Task<IReadOnlyList<string>?> ChangedSinceAsync(
+        AnchorDb db, string projectId, CollectionDef table, string id, long baseVersion, IEnumerable<string> fields, CancellationToken ct)
+    {
+        var row = db.Records.Local.FirstOrDefault(r => r.Collection == table.Name && r.Id == id)
+                  ?? await db.Records.AsNoTracking().SingleOrDefaultAsync(r => r.ProjectId == projectId && r.Collection == table.Name && r.Id == id, ct);
+        if (row is null || row.Deleted || baseVersion < 1 || baseVersion > row.Version) return null;
+        if (baseVersion == row.Version) return [];
+        var names = table.AllNames().ToList();
+        var then = await db.AuditEntries.AsNoTracking()
+            .Where(e => e.ProjectId == projectId && names.Contains(e.Collection!) && e.RecordId == id && e.Action.StartsWith("record."))
+            .OrderBy(e => e.Seq).Skip((int)baseVersion - 1).Select(e => e.AfterJson).FirstOrDefaultAsync(ct);
+        if (then is null) return null;
+        var before = JsonNode.Parse(then) as JsonObject ?? [];
+        var now = JsonNode.Parse(row.DataJson ?? "{}") as JsonObject ?? [];
+        return fields.Where(f => !JsonNode.DeepEquals(before[f], now[f])).ToList();
     }
 
     internal static Task<CollectionDef?> FindCollectionAsync(AnchorDb db, string projectId, string name, CancellationToken ct) =>

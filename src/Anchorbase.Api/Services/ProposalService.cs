@@ -20,80 +20,244 @@ public sealed class ProposalService(AnchorDb db, ProjectWriter writer, Streams.S
         var query = db.Proposals.AsNoTracking().Where(p => p.ProjectId == projectId);
         if (!string.IsNullOrWhiteSpace(status)) query = query.Where(p => p.Status == status);
         if (!string.IsNullOrWhiteSpace(proposedBy)) query = query.Where(p => p.ProposedBy == proposedBy);
-        return (await query.OrderBy(p => p.CreatedAt).ToListAsync(ct)).Select(ProposalDto.From).ToList();
+        var list = new List<ProposalDto>();
+        var tables = new Dictionary<string, CollectionDef?>();
+        foreach (var p in await query.OrderBy(p => p.CreatedAt).ToListAsync(ct))
+        {
+            var dto = ProposalDto.From(p);
+            // A pending change to a row that has moved on: does it still apply? Say which of its fields others changed.
+            if (p.Status == ProposalStatus.Pending && p.Operation is "update" or "delete" && p.BaseVersion is { } bv)
+            {
+                if (!tables.TryGetValue(p.Collection, out var def))
+                    tables[p.Collection] = def = await RecordService.FindCollectionAsync(db, projectId, p.Collection, ct);
+                if (def is not null)
+                {
+                    var current = await db.Records.AsNoTracking().Where(r => r.ProjectId == projectId && r.Collection == def.Name && r.Id == p.RecordId)
+                        .Select(r => (long?)r.Version).FirstOrDefaultAsync(ct);
+                    if (current != bv)
+                    {
+                        var fields = p.Operation == "delete" ? ["*"] : (Json.Parse(p.DataJson) as JsonObject ?? []).Select(kv => kv.Key).ToList();
+                        dto = dto with { ChangedSince = p.Operation == "delete"
+                            ? ["*"]
+                            : await RecordService.ChangedSinceAsync(db, projectId, def, p.RecordId, bv, fields, ct) ?? ["*"] };
+                    }
+                }
+            }
+
+            list.Add(dto);
+        }
+
+        var ids = list.Select(p => p.Id).ToList();
+        var comments = (await db.ProposalComments.AsNoTracking().Where(c => c.ProjectId == projectId && ids.Contains(c.ProposalId)).OrderBy(c => c.At).ToListAsync(ct))
+            .ToLookup(c => c.ProposalId);
+        return list.Select(p => comments.Contains(p.Id) ? p with { Comments = comments[p.Id].Select(CommentDto.From).ToList() } : p).ToList();
     }
 
-    public async Task<Decision> ApproveAsync(Principal approver, string projectId, string proposalId, string? note, CancellationToken ct)
+    public async Task<Decision> ApproveAsync(Principal approver, string projectId, string proposalId, string? note, CancellationToken ct, JsonObject? edits = null)
     {
         RequireOwner(approver);
         string? published = null;
         var decision = await writer.WriteAsync(projectId, async scope =>
         {
             var proposal = await LoadPendingAsync(scope, proposalId, ct);
-            if (proposal.Operation == "publish")
-            {
-                published = await PublishHeldAsync(scope, proposal, approver, note, ct);
-                return new Decision(ProposalDto.From(proposal), null);
-            }
-
-            if (proposal.Operation == "enqueue")
-            {
-                // A job someone asked to run: queued now, in this transaction, as theirs.
-                Decide(proposal, approver, note);
-                var job = await jobs.QueueApprovedAsync(scope, proposal, ct);
-                if (job is null)
-                {
-                    proposal.Status = ProposalStatus.Conflicted;
-                    proposal.DecisionNote = "The function no longer exists.";
-                    scope.Audit(approver.Actor, "proposal.conflicted", proposal.Collection, detail: $"{proposal.Id}: {proposal.DecisionNote}");
-                }
-                else
-                {
-                    proposal.Status = ProposalStatus.Applied;
-                    scope.Audit(approver.Actor, "proposal.approved", proposal.Collection, job.Id,
-                        detail: $"{proposal.Id}: queued {job.Function}, asked for by {proposal.ProposedByName}");
-                }
-
-                return new Decision(ProposalDto.From(proposal), null);
-            }
-
-            var collection = await scope.TableAsync(proposal.Collection, ct);
-
-            WriteOutcome outcome;
-            if (collection is null)
-            {
-                outcome = new WriteOutcome.NotFound($"Collection '{proposal.Collection}' no longer exists.");
-            }
-            else
-            {
-                var request = new ChangeRequest(proposal.Collection, proposal.Operation, proposal.RecordId,
-                    Json.Parse(proposal.DataJson) as JsonObject, proposal.BaseVersion, proposal.Reason);
-                var (plan, error) = await RecordService.PlanAsync(scope, collection, request, ct);
-                outcome = error ?? RecordService.Apply(scope, approver.Actor, collection, proposal.Operation, plan!,
-                    via: $"Approved {proposal.Id}, proposed by {proposal.ProposedByName}" + (note is null ? "" : $": {note}"));
-            }
-
-            Decide(proposal, approver, note);
-            if (outcome is WriteOutcome.Applied applied)
-            {
-                proposal.Status = ProposalStatus.Applied;
-                proposal.ResultVersion = applied.Record.Version;
-                scope.Audit(approver.Actor, "proposal.approved", proposal.Collection, proposal.RecordId, detail: proposal.Id);
-            }
-            else
-            {
-                // The record moved on since the agent proposed this. Nothing is applied; the agent can re-propose.
-                proposal.Status = ProposalStatus.Conflicted;
-                proposal.DecisionNote = Describe(outcome);
-                scope.Audit(approver.Actor, "proposal.conflicted", proposal.Collection, proposal.RecordId,
-                    detail: $"{proposal.Id}: {proposal.DecisionNote}");
-            }
-
-            return new Decision(ProposalDto.From(proposal), outcome);
+            // A change set is decided whole: approving one part of it alone would apply half of what the agent meant.
+            if (proposal.ChangeSetId is { } setId && await scope.Db.Proposals.AnyAsync(x => x.ProjectId == projectId && x.ChangeSetId == setId
+                    && x.Id != proposal.Id && x.Status == ProposalStatus.Pending, ct))
+                throw new ApiError(409, "part_of_change_set", $"This change is part of change set {setId}; approve or reject the set as a whole.");
+            var (d, topic) = await ApproveInScopeAsync(scope, approver, proposal, note, edits, ct);
+            published = topic;
+            return d;
         }, ct);
         if (published is not null) signals.Notify(projectId, published);
         if (decision.Proposal.Operation == "enqueue") runner.Wake();
         return decision;
+    }
+
+    /// <summary>
+    /// Approves a change set: every change in it, in the order they were asked for, in one transaction. If any one of them
+    /// can no longer apply, none do (the set stays pending, so someone can reject it, or the agent can ask again).
+    /// </summary>
+    public async Task<IReadOnlyList<Decision>> ApproveSetAsync(Principal approver, string projectId, string setId, string? note, CancellationToken ct)
+    {
+        RequireOwner(approver);
+        var published = new List<string>();
+        var decisions = await writer.WriteAsync(projectId, async scope =>
+        {
+            var members = await scope.Db.Proposals.Where(p => p.ProjectId == projectId && p.ChangeSetId == setId && p.Status == ProposalStatus.Pending)
+                .OrderBy(p => p.CreatedAt).ThenBy(p => p.Id).ToListAsync(ct);
+            if (members.Count == 0) throw new ApiError(404, "not_found", $"No pending change set '{setId}'.");
+            var list = new List<Decision>();
+            foreach (var proposal in members)
+            {
+                var (d, topic) = await ApproveInScopeAsync(scope, approver, proposal, note, null, ct);
+                if (topic is not null) published.Add(topic);
+                if (d.Proposal.Status is ProposalStatus.Conflicted)
+                    throw new ApiError(409, "conflict", $"Nothing in the set was applied: {proposal.Collection}/{proposal.RecordId} can no longer apply ({d.Proposal.DecisionNote}).");
+                list.Add(d);
+            }
+
+            scope.Audit(approver.Actor, "changeset.approved", detail: $"{setId}: {members.Count} change{(members.Count == 1 ? "" : "s")}" + (note is null ? "" : $": {note}"));
+            return (IReadOnlyList<Decision>)list;
+        }, ct);
+        foreach (var t in published.Distinct()) signals.Notify(projectId, t);
+        return decisions;
+    }
+
+    public Task<IReadOnlyList<Decision>> RejectSetAsync(Principal approver, string projectId, string setId, string? note, CancellationToken ct)
+    {
+        RequireOwner(approver);
+        return writer.WriteAsync(projectId, async scope =>
+        {
+            var members = await scope.Db.Proposals.Where(p => p.ProjectId == projectId && p.ChangeSetId == setId && p.Status == ProposalStatus.Pending).ToListAsync(ct);
+            if (members.Count == 0) throw new ApiError(404, "not_found", $"No pending change set '{setId}'.");
+            foreach (var p in members)
+            {
+                Decide(p, approver, note);
+                p.Status = ProposalStatus.Rejected;
+                scope.Audit(approver.Actor, "proposal.rejected", p.Collection, p.RecordId, detail: p.Id + (note is null ? "" : $": {note}"));
+            }
+
+            scope.Audit(approver.Actor, "changeset.rejected", detail: setId + (note is null ? "" : $": {note}"));
+            return (IReadOnlyList<Decision>)members.Select(p => new Decision(ProposalDto.From(p), null)).ToList();
+        }, ct);
+    }
+
+    /// <summary>Decides one proposal inside a write. Returns the decision, and the topic messages were published to, if any.</summary>
+    private async Task<(Decision Decision, string? Topic)> ApproveInScopeAsync(
+        WriteScope scope, Principal approver, Proposal proposal, string? note, JsonObject? edits, CancellationToken ct)
+    {
+        // Four eyes: whoever asked for a change cannot also be the one who lets it through.
+        if (proposal.ProposedBy == approver.KeyId)
+            throw new ApiError(403, "own_proposal", "You proposed this change, so someone else must approve it.");
+        var gov = await scope.GovernanceAsync(ct);
+        if (gov.ApprovalsByPeopleOnly && !approver.IsPerson)
+            throw new ApiError(403, "people_only", "In this project only people approve changes, signed in to the studio; keys cannot.");
+        if (gov.RequireStrongAuthToApprove && approver.IsPerson && !approver.StrongAuth)
+            throw new ApiError(403, "strong_auth", "In this project approving needs two-step sign-in. Set up an authenticator under Your account, then sign in again.");
+        if (proposal.ExpiresAt is { } expires && expires < Clock.Now())
+            throw new ApiError(409, "expired", "This proposal has expired; nobody decided it in time. Ask the agent to propose it again.");
+
+        // Two people: the first approval is recorded and the change waits for the second, from someone else.
+        var approvals = Json.Parse(proposal.ApprovalsJson) as JsonArray ?? [];
+        if (approvals.Any(a => a?["id"]?.GetValue<string>() == approver.KeyId))
+            throw new ApiError(409, "already_approved", "You have already approved this; it needs someone else too.");
+        if (approvals.Count + 1 < proposal.RequiredApprovals)
+        {
+            approvals.Add(new JsonObject { ["id"] = approver.KeyId, ["name"] = approver.Name, ["at"] = Clock.Format(Clock.Now()), ["note"] = note });
+            proposal.ApprovalsJson = approvals.ToJsonString();
+            scope.Audit(approver.Actor, "proposal.endorsed", proposal.Collection, proposal.RecordId,
+                detail: $"{proposal.Id}: approval {approvals.Count} of {proposal.RequiredApprovals}" + (note is null ? "" : $": {note}"));
+            return (new Decision(ProposalDto.From(proposal), null), null);
+        }
+
+        var others = approvals.Count == 0 ? "" : $", after {string.Join(", ", approvals.Select(a => a?["name"]?.GetValue<string>()))}";
+        if (proposal.Operation == "publish")
+            return (new Decision(ProposalDto.From(proposal), null), await PublishHeldAsync(scope, proposal, approver, note, ct));
+
+        if (proposal.Operation == "enqueue")
+        {
+            // A job someone asked to run: queued now, in this transaction, as theirs.
+            Decide(proposal, approver, note);
+            var job = await jobs.QueueApprovedAsync(scope, proposal, ct);
+            if (job is null)
+            {
+                proposal.Status = ProposalStatus.Conflicted;
+                proposal.DecisionNote = "The function no longer exists.";
+                scope.Audit(approver.Actor, "proposal.conflicted", proposal.Collection, detail: $"{proposal.Id}: {proposal.DecisionNote}");
+            }
+            else
+            {
+                proposal.Status = ProposalStatus.Applied;
+                scope.Audit(approver.Actor, "proposal.approved", proposal.Collection, job.Id,
+                    detail: $"{proposal.Id}: queued {job.Function}, asked for by {proposal.ProposedByName}{others}");
+            }
+
+            return (new Decision(ProposalDto.From(proposal), null), null);
+        }
+
+        // The approver may adjust what is applied (a figure, a spelling): the change as asked for stays in the log.
+        var edited = "";
+        if (edits is { Count: > 0 })
+        {
+            if (proposal.Operation == "delete") throw new ApiError(422, "invalid", "A delete has nothing to edit.");
+            if (!approver.CanDo(proposal.Collection, "update")) throw new ApiError(403, "forbidden", "You may not change this table yourself, so you cannot edit what an agent asked for.");
+            var data = Json.Parse(proposal.DataJson) as JsonObject ?? [];
+            foreach (var (k, v) in edits) data[k] = v?.DeepClone();
+            scope.Audit(approver.Actor, "proposal.edited", proposal.Collection, proposal.RecordId, before: proposal.DataJson, after: data.ToJsonString(),
+                detail: $"{proposal.Id}: {string.Join(", ", edits.Select(kv => kv.Key))} changed before approving");
+            proposal.DataJson = data.ToJsonString();
+            edited = $"; edited by {approver.Name} ({string.Join(", ", edits.Select(kv => kv.Key))})";
+        }
+
+        var collection = await scope.TableAsync(proposal.Collection, ct);
+        WriteOutcome outcome;
+        if (collection is null)
+        {
+            outcome = new WriteOutcome.NotFound($"Collection '{proposal.Collection}' no longer exists.");
+        }
+        else
+        {
+            var request = new ChangeRequest(proposal.Collection, proposal.Operation, proposal.RecordId,
+                Json.Parse(proposal.DataJson) as JsonObject, proposal.BaseVersion, proposal.Reason);
+            var (plan, error) = await RecordService.PlanAsync(scope, collection, request, ct);
+            var rebased = "";
+            // The row moved on, but nobody touched the fields this change sets: it still says what the agent meant,
+            // so apply it on top of the newer row rather than make someone ask the agent again.
+            if (error is WriteOutcome.Conflict && proposal.Operation == "update" && proposal.BaseVersion is { } seen
+                && await RecordService.ChangedSinceAsync(scope.Db, scope.Project.Id, collection, proposal.RecordId, seen,
+                    (request.Data ?? []).Select(kv => kv.Key), ct) is { Count: 0 })
+            {
+                (plan, error) = await RecordService.PlanAsync(scope, collection, request with { BaseVersion = null }, ct);
+                rebased = $" (the row moved on from version {seen}; none of the fields it sets had changed)";
+            }
+
+            outcome = error ?? RecordService.Apply(scope, approver.Actor, collection, proposal.Operation, plan!,
+                via: $"Approved {proposal.Id}, proposed by {proposal.ProposedByName}{others}{rebased}{edited}" + (proposal.Reason is null ? "" : $" ({proposal.Reason})") + (note is null ? "" : $": {note}"));
+        }
+
+        Decide(proposal, approver, note);
+        if (outcome is WriteOutcome.Applied applied)
+        {
+            proposal.Status = ProposalStatus.Applied;
+            proposal.ResultVersion = applied.Record.Version;
+            scope.Audit(approver.Actor, "proposal.approved", proposal.Collection, proposal.RecordId, detail: proposal.Id + others);
+        }
+        else
+        {
+            // The record moved on since the agent proposed this. Nothing is applied; the agent can re-propose.
+            proposal.Status = ProposalStatus.Conflicted;
+            proposal.DecisionNote = Describe(outcome);
+            scope.Audit(approver.Actor, "proposal.conflicted", proposal.Collection, proposal.RecordId,
+                detail: $"{proposal.Id}: {proposal.DecisionNote}");
+        }
+
+        return (new Decision(ProposalDto.From(proposal), outcome), null);
+    }
+
+    // ---------------------------------------------------------------- Comments
+
+    /// <summary>
+    /// A note on a proposal: a person asking the agent something, or the agent answering. The proposer and anyone who may
+    /// decide it can comment; the comment is in the audit log too.
+    /// </summary>
+    public async Task<CommentDto> CommentAsync(Principal who, string projectId, string proposalId, string? text, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(text)) throw new ApiError(422, "invalid", "Write something.");
+        if (text.Length > 4000) throw new ApiError(422, "invalid", "Keep a comment under 4,000 characters.");
+        return await writer.WriteAsync(projectId, async scope =>
+        {
+            var p = await scope.Db.Proposals.SingleOrDefaultAsync(x => x.ProjectId == projectId && x.Id == proposalId, ct)
+                    ?? throw new ApiError(404, "not_found", $"No proposal '{proposalId}'.");
+            if (p.ProposedBy != who.KeyId && !who.CanApprove) throw new ApiError(403, "forbidden", "Only the proposer and the people who decide it can comment.");
+            var c = new ProposalComment
+            {
+                Id = Ids.New("cmt"), ProjectId = projectId, ProposalId = proposalId, ById = who.KeyId, ByName = who.Name,
+                ByKind = who.Actor.Kind, Text = text.Trim(), At = Clock.Now(),
+            };
+            scope.Db.ProposalComments.Add(c);
+            scope.Audit(who.Actor, "proposal.commented", p.Collection, p.RecordId, detail: $"{p.Id}: {c.Text}");
+            return CommentDto.From(c);
+        }, ct);
     }
 
     /// <summary>
@@ -148,10 +312,19 @@ public sealed class ProposalService(AnchorDb db, ProjectWriter writer, Streams.S
         return writer.WriteAsync(projectId, async scope =>
         {
             var proposal = await LoadPendingAsync(scope, proposalId, ct);
-            Decide(proposal, approver, note);
-            proposal.Status = ProposalStatus.Rejected;
-            scope.Audit(approver.Actor, "proposal.rejected", proposal.Collection, proposal.RecordId,
-                detail: proposal.Id + (note is null ? "" : $": {note}"));
+            // Rejecting part of a change set rejects the set: what is left would not be what the agent asked for.
+            var members = proposal.ChangeSetId is { } setId
+                ? await scope.Db.Proposals.Where(x => x.ProjectId == projectId && x.ChangeSetId == setId && x.Status == ProposalStatus.Pending).ToListAsync(ct)
+                : [proposal];
+            foreach (var member in members)
+            {
+                Decide(member, approver, note);
+                member.Status = ProposalStatus.Rejected;
+                scope.Audit(approver.Actor, "proposal.rejected", member.Collection, member.RecordId,
+                    detail: member.Id + (note is null ? "" : $": {note}"));
+            }
+
+            if (members.Count > 1) scope.Audit(approver.Actor, "changeset.rejected", detail: proposal.ChangeSetId + (note is null ? "" : $": {note}"));
             return new Decision(ProposalDto.From(proposal), null);
         }, ct);
     }

@@ -86,6 +86,9 @@ public sealed partial class StreamService(AnchorDb db, ProjectWriter writer, Str
             if (publish) throw new ApiError(409, "read_only", $"'{name}' is the stream of the table's changes: change its rows to add to it.");
             if (!await db.Collections.AsNoTracking().AnyAsync(c => c.ProjectId == projectId && c.Name == table, ct) || !p.CanRead(table))
                 throw new ApiError(404, "not_found", $"No table '{table}' you can read.");
+            // A key held to some rows or fields of the table would see everything in its change stream: it reads through the API instead.
+            if (Security.FieldAccess.Limited(p, table))
+                throw new ApiError(403, "forbidden", $"This key may read only some rows or fields of '{table}', so not its whole change stream. Read the rows through the API.");
             return new TopicRef(name, "table", 1, table, null);
         }
 

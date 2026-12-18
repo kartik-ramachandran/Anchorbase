@@ -69,30 +69,44 @@ public static class GraphApi
 
         if (string.IsNullOrWhiteSpace(request?.Query)) throw new ApiError(400, "bad_request", "The request has no query.");
 
+        var result = await ExecuteAsync(access, db, cache, http.RequestServices, request.Query, request.Variables, request.OperationName, ct);
+        http.Response.ContentType = "application/json; charset=utf-8";
+        await Serializer.WriteAsync(http.Response.Body, result, ct);
+    }
+
+    /// <summary>A GraphQL query or mutation as JSON text ({ data, errors }): for MCP and Agent2Agent, whose agents ask in GraphQL to follow references.</summary>
+    public static async Task<string> ExecuteToJsonAsync(ProjectAccess access, AnchorDb db, IMemoryCache cache, IServiceProvider services, string query,
+        string? variablesJson, CancellationToken ct)
+    {
+        var variables = string.IsNullOrWhiteSpace(variablesJson) ? null : Serializer.Deserialize<Inputs>(variablesJson);
+        var result = await ExecuteAsync(access, db, cache, services, query, variables, null, ct);
+        return Serializer.Serialize(result);
+    }
+
+    private static async Task<ExecutionResult> ExecuteAsync(ProjectAccess access, AnchorDb db, IMemoryCache cache, IServiceProvider services, string query,
+        Inputs? variables, string? operationName, CancellationToken ct)
+    {
         var schema = await SchemaAsync(access, db, cache, ct);
-        var result = await Executer.ExecuteAsync(o =>
+        return await Executer.ExecuteAsync(o =>
         {
             o.Schema = schema;
-            o.Query = request.Query;
-            o.OperationName = request.OperationName;
-            o.Variables = request.Variables;
-            o.UserContext = new Dictionary<string, object?> { ["anchorbase"] = new GraphContext(access.Principal, access.Project.Id, http.RequestServices) };
-            o.RequestServices = http.RequestServices;
+            o.Query = query;
+            o.OperationName = operationName;
+            o.Variables = variables;
+            o.UserContext = new Dictionary<string, object?> { ["anchorbase"] = new GraphContext(access.Principal, access.Project.Id, services) };
+            o.RequestServices = services;
             o.CancellationToken = ct;
             // Guard against queries that are too deep or too big to answer cheaply.
             o.ValidationRules = DocumentValidator.CoreRules.Append(new ComplexityValidationRule(new ComplexityOptions { MaxDepth = 12, MaxComplexity = 50_000 }));
             o.UnhandledExceptionDelegate = c =>
             {
-                var dev = http.RequestServices.GetRequiredService<IWebHostEnvironment>().IsDevelopment();
+                var dev = services.GetRequiredService<IWebHostEnvironment>().IsDevelopment();
                 c.ErrorMessage = c.OriginalException is ApiError e ? e.Message
                     : dev ? $"{c.OriginalException.GetType().Name}: {c.OriginalException.Message}"
                     : "Something went wrong answering this part of the query.";
                 return Task.CompletedTask;
             };
         });
-
-        http.Response.ContentType = "application/json; charset=utf-8";
-        await Serializer.WriteAsync(http.Response.Body, result, ct);
     }
 
     /// <summary>The schema for this project and this caller's access, cached by a fingerprint of both.</summary>

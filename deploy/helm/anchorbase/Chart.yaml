@@ -1,0 +1,19 @@
+apiVersion: v2
+name: anchorbase
+description: >
+  Anchorbase: a backend that lets AI agents change business data through approvals and a tamper-evident audit log.
+  Needs an external PostgreSQL 15+ server; this chart does not install one.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.25.0-0"
+home: https://github.com/kartik-ramachandran/Anchorbase
+sources:
+  - https://github.com/kartik-ramachandran/Anchorbase
+keywords:
+  - postgresql
+  - backend
+  - agents
+  - audit
+annotations:
+  artifacthub.io/license: AGPL-3.0-only

@@ -10,7 +10,7 @@ namespace Anchorbase.Api.Endpoints;
 /// <summary>Edge functions and their schedules: defining them (project admins), and calling them at their address.</summary>
 public static class FunctionsApi
 {
-    public sealed record TestBody(string? Method, string? Path, Dictionary<string, string>? Query, Dictionary<string, string>? Headers, JsonNode? Body, string? Code);
+    public sealed record TestBody(string? Method, string? Path, Dictionary<string, string>? Query, Dictionary<string, string>? Headers, JsonNode? Body, string? Code, string? Language = null);
 
     public sealed record SecretBody(string? Value);
 
@@ -54,7 +54,7 @@ public static class FunctionsApi
             var a = await Access(http, projectId);
             var text = body.Body switch { null => null, JsonValue v when v.TryGetValue(out string? s) => s, var node => node.ToJsonString() };
             var request = new FunctionRequest((body.Method ?? "POST").ToUpperInvariant(), body.Path ?? "/", body.Query ?? [], body.Headers ?? [], text, "studio");
-            var (result, run) = await fns.TestAsync(a.Principal, projectId, name, request, body.Code, ct);
+            var (result, run) = await fns.TestAsync(a.Principal, projectId, name, request, body.Code, ct, body.Language);
             return Results.Ok(new { run, result.Status, result.StatusCode, result.Headers, result.Body, result.Logs, result.Error, result.Ms });
         });
 

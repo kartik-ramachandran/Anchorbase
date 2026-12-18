@@ -56,6 +56,9 @@ public sealed class TestHost : WebApplicationFactory<Program>
         builder.UseSetting("Anchorbase:Smtp:OutboxFolder", Path.Combine(StorageRoot, "outbox"));
         builder.UseSetting("Anchorbase:GoldRefreshSeconds", "0"); // Tests refresh gold themselves.
         builder.UseSetting("Anchorbase:Embeddings:WorkerSeconds", "0"); // And run the embedding worker themselves.
+        builder.UseSetting("Anchorbase:GovernanceWorkerSeconds", "0"); // And the governance worker (notifications, expiry, checks).
+        builder.UseSetting("Anchorbase:AuditForwardSeconds", "0"); // And the SIEM forwarder.
+        builder.UseSetting("Anchorbase:Backups:EveryHours", "0"); // Tests back up when they mean to.
         foreach (var (key, value) in Settings) builder.UseSetting(key, value);
         builder.ConfigureTestServices(s => ExtraServices?.Invoke(s));
     }
@@ -146,15 +149,21 @@ public sealed class TestHost : WebApplicationFactory<Program>
             try
             {
                 // Each project's own database first: its silver role, then the database itself.
-                var own = new List<string>();
-                WithDb(db => own.AddRange(db.ProjectPlacements.Where(p => p.Kind == "database").Select(p => p.Database).ToList()));
-                foreach (var name in own)
+                var own = new List<Anchorbase.Api.Domain.ProjectPlacement>();
+                WithDb(db => own.AddRange(db.ProjectPlacements.Where(p => p.Kind == "database").ToList()));
+                var databases = Services.GetRequiredService<Anchorbase.Api.Data.ProjectDatabases>();
+                foreach (var placement in own)
                 {
+                    var name = placement.Database;
                     try
                     {
-                        using (var pdb = new Anchorbase.Api.Data.AnchorDb(Anchorbase.Api.Data.ProjectDatabases.Options($"{PgBase!.TrimEnd(';')};Database={name}")))
+                        var direct = $"{PgBase!.TrimEnd(';')};Database={name}";
+                        using (var pdb = new Anchorbase.Api.Data.AnchorDb(Anchorbase.Api.Data.ProjectDatabases.Options(direct)))
                             roles.AddRange(pdb.Projects.Where(p => p.SilverRole != null).Select(p => p.SilverRole!).ToList());
-                        Npgsql.NpgsqlConnection.ClearAllPools();
+                        // Only this database's pools: clearing every pool would drop the connections of tests running alongside,
+                        // and the churn runs Windows out of ports.
+                        using (var c1 = new Npgsql.NpgsqlConnection(direct)) Npgsql.NpgsqlConnection.ClearPool(c1);
+                        using (var c2 = new Npgsql.NpgsqlConnection(databases.ConnectionFor(placement))) Npgsql.NpgsqlConnection.ClearPool(c2);
                         using var conn = new Npgsql.NpgsqlConnection($"{PgBase!.TrimEnd(';')};Database=postgres");
                         conn.Open();
                         using var drop = new Npgsql.NpgsqlCommand($"DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)", conn);

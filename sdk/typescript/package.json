@@ -1,0 +1,36 @@
+{
+  "name": "@anchorbase/client",
+  "version": "0.1.0",
+  "description": "Client for Anchorbase: rows with approvals, sign-in, storage, functions, jobs, streams, realtime and GraphQL.",
+  "author": "Anchorbase contributors",
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kartik-ramachandran/Anchorbase.git",
+    "directory": "sdk/typescript"
+  },
+  "homepage": "https://github.com/kartik-ramachandran/Anchorbase/tree/main/sdk/typescript",
+  "keywords": ["anchorbase", "backend", "database", "agents", "approvals", "realtime"],
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "README.md"],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test --test-concurrency=1 \"test/*.test.mjs\"",
+    "prepublishOnly": "npm run build"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0"
+  }
+}

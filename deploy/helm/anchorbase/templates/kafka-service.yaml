@@ -1,0 +1,26 @@
+{{- if .Values.kafka.enabled }}
+# Kafka clients connect here over plain TCP. Point kafka.advertisedHost at this Service's address.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "anchorbase.fullname" . }}-kafka
+  labels:
+    {{- include "anchorbase.labels" . | nindent 4 }}
+  {{- with .Values.kafka.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.kafka.service.type }}
+  {{- with .Values.kafka.service.loadBalancerSourceRanges }}
+  loadBalancerSourceRanges:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    {{- include "anchorbase.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: kafka
+      port: {{ .Values.kafka.service.port }}
+      targetPort: kafka
+      protocol: TCP
+{{- end }}

@@ -1,0 +1,57 @@
+Anchorbase {{ .Chart.AppVersion }} is installed as {{ include "anchorbase.fullname" . }}, region {{ index .Values.config "Anchorbase__Region" }}, with {{ .Values.replicaCount }} replica(s).
+
+Open it:
+{{- if index .Values.config "Anchorbase__PublicUrl" }}
+  {{ index .Values.config "Anchorbase__PublicUrl" }}
+{{- else if .Values.ingress.enabled }}
+{{- range .Values.ingress.hosts }}
+  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}
+{{- end }}
+{{- else }}
+  kubectl --namespace {{ .Release.Namespace }} port-forward service/{{ include "anchorbase.fullname" . }} 5310:{{ .Values.service.port }}
+  then http://localhost:5310
+{{- end }}
+
+Check it is up:
+  kubectl --namespace {{ .Release.Namespace }} rollout status deployment/{{ include "anchorbase.fullname" . }}
+  The first start of a new version upgrades the database before /health answers.
+
+Anchorbase uses the external PostgreSQL in ConnectionStrings__Anchorbase. Its login needs CREATEDB (a database per
+project) and CREATEROLE (the SQL editor). Back that server up: it holds every project and its audit log.
+{{- if not (index .Values.config "Anchorbase__PublicUrl") }}
+
+WARNING: config.Anchorbase__PublicUrl is not set. Links in emails and the addresses given to agents will use the
+request's host. Set it to the public HTTPS address.
+{{- end }}
+{{- $provider := include "anchorbase.blobProvider" . }}
+{{- if and (eq $provider "disk") (not .Values.persistence.enabled) }}
+
+WARNING: files are stored on disk (Anchorbase__Blobs__Provider=disk) but persistence is off. Uploaded files are lost
+when a pod stops. Turn on persistence, or use s3 or azure (see examples/).
+{{- end }}
+{{- if and (eq $provider "disk") .Values.persistence.enabled (gt (int .Values.replicaCount) 1) (not (has "ReadWriteMany" .Values.persistence.accessModes)) }}
+
+WARNING: {{ .Values.replicaCount }} replicas share a disk volume that is not ReadWriteMany. Pods on different nodes
+cannot all mount it. Use a ReadWriteMany storage class, one replica, or s3 or azure storage.
+{{- end }}
+{{- if not .Values.keysCertificate.existingSecret }}
+
+NOTE: keysCertificate is not set, so the Data Protection keys are stored unencrypted in the database. Recommended in
+production: a .pfx certificate in a Secret, under the key keys.pfx.
+{{- end }}
+{{- if eq (toString (index .Values.config "Anchorbase__AllowPrivateNetworkTargets")) "true" }}
+
+WARNING: Anchorbase__AllowPrivateNetworkTargets is true. Webhooks, remote agents and functions can call addresses
+inside the cluster. Leave it off in production.
+{{- end }}
+{{- if .Values.kafka.enabled }}
+
+Kafka clients: bootstrap.servers={{ .Values.kafka.advertisedHost }}:{{ .Values.kafka.service.port }}, SASL/PLAIN with the
+project id as user name and a project key as password. Point {{ .Values.kafka.advertisedHost }} at:
+  kubectl --namespace {{ .Release.Namespace }} get service {{ include "anchorbase.fullname" . }}-kafka
+{{- if not .Values.kafka.tls.existingSecret }}
+WARNING: the Kafka listener has no TLS certificate, so project keys cross the network unencrypted.
+{{- end }}
+{{- end }}
+
+Production checklist: README.md, "Going to production". Clouds and regions: docs/DEPLOYMENT.md.

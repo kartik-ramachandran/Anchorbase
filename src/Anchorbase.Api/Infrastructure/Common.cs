@@ -7,6 +7,25 @@ using System.Text.Json.Nodes;
 
 namespace Anchorbase.Api.Infrastructure;
 
+/// <summary>
+/// Proxies in front of Anchorbase. Only with Enabled are X-Forwarded-For and X-Forwarded-Proto believed, and then only from
+/// the proxies and networks listed (none listed: from anyone, for a proxy whose address changes; keep the app unreachable
+/// except through it). Without this, behind a proxy every client shares one rate limit and cookies lose Secure.
+/// </summary>
+public sealed class ProxyOptions
+{
+    public bool Enabled { get; set; }
+
+    /// <summary>Proxy addresses, e.g. 10.0.0.4.</summary>
+    public List<string> KnownProxies { get; set; } = [];
+
+    /// <summary>Proxy networks, e.g. 10.0.0.0/8.</summary>
+    public List<string> KnownNetworks { get; set; } = [];
+
+    /// <summary>How many proxies deep to look: 1 for one load balancer.</summary>
+    public int ForwardLimit { get; set; } = 1;
+}
+
 public sealed class AnchorOptions
 {
     /// <summary>The region this deployment serves. Every project created here is pinned to it.</summary>
@@ -39,6 +58,27 @@ public sealed class AnchorOptions
     /// <summary>Lets people create accounts themselves. Off means invitations only.</summary>
     public bool AllowSignup { get; set; } = true;
 
+    /// <summary>
+    /// Requests per minute for each key (or signed-in person, or address), across the API, MCP and GraphQL. Stops one
+    /// runaway agent from starving everyone else. 0 turns the limit off (benchmarks, bulk loads from one key).
+    /// </summary>
+    public int RequestsPerMinutePerKey { get; set; } = 6000;
+
+    /// <summary>
+    /// How often, in seconds, the governance worker tells approvers about new proposals, sends reminders, expires stale
+    /// proposals and runs scheduled audit checks. 0 turns it off (tests run it themselves).
+    /// </summary>
+    public int GovernanceWorkerSeconds { get; set; } = 30;
+
+    /// <summary>How often new audit entries are streamed to SIEM sinks, in seconds. 0: never by itself.</summary>
+    public int AuditForwardSeconds { get; set; } = 10;
+
+    /// <summary>How long the record of what agents read is kept, in days.</summary>
+    public int AccessLogDays { get; set; } = 90;
+
+    /// <summary>When Anchorbase runs behind a load balancer or proxy that does TLS: which ones to believe about the client.</summary>
+    public ProxyOptions Proxy { get; set; } = new();
+
     public SmtpOptions Smtp { get; set; } = new();
 
     /// <summary>
@@ -63,6 +103,12 @@ public sealed class AnchorOptions
     public BlobOptions Blobs { get; set; } = new();
 
     public LakeOptions Lake { get; set; } = new();
+
+    /// <summary>Where signed audit anchors are published. See <see cref="AnchorPublishOptions"/>.</summary>
+    public AnchorPublishOptions Anchors { get; set; } = new();
+
+    /// <summary>Scheduled backups of every project. See <see cref="BackupOptions"/>.</summary>
+    public BackupOptions Backups { get; set; } = new();
 
     public EmbeddingOptions Embeddings { get; set; } = new();
 
@@ -307,6 +353,55 @@ public sealed class AssistantOptions
     public int TimeoutSeconds { get; set; } = 240;
 
     public bool Enabled => !string.Equals(Provider, "none", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(Provider);
+}
+
+/// <summary>
+/// Signed audit anchors: after each scheduled audit check that passes, the chain's head is signed and published outside
+/// the database, never overwritten. For real write-once storage, point Store at a bucket with S3 Object Lock (compliance
+/// mode) or an Azure container with an immutability policy: then not even this server can change what it published.
+/// </summary>
+/// <summary>
+/// Backups: each project, whole (rows, audit log, settings, files), as one compressed file, on a schedule, kept for a
+/// while, and each one checked by reading it back and verifying its audit chain. For a database server's own
+/// point-in-time recovery (PostgreSQL WAL archiving, a cloud database's PITR), see DEPLOYMENT.md: these sit on top.
+/// </summary>
+public sealed class BackupOptions
+{
+    /// <summary>How often each project is backed up, in hours. 0: only when asked.</summary>
+    public int EveryHours { get; set; } = 24;
+
+    /// <summary>How long backups are kept, in days. The newest is always kept.</summary>
+    public int KeepDays { get; set; } = 14;
+
+    /// <summary>"blobs" (the region's store, under backups/; the default), "disk", "s3", "azure" or "none".</summary>
+    public string Store { get; set; } = "blobs";
+
+    public BlobOptions Blobs { get; set; } = new();
+
+    public string? Folder { get; set; }
+}
+
+public sealed class AnchorPublishOptions
+{
+    /// <summary>
+    /// "blobs": the region's own blob store, under anchors/ (the default). "disk", "s3" or "azure": a store of their own,
+    /// set in <see cref="Blobs"/> (with <see cref="Folder"/> for disk). "none": kept in the project's database only.
+    /// </summary>
+    public string Store { get; set; } = "blobs";
+
+    public BlobOptions Blobs { get; set; } = new();
+
+    /// <summary>For Store "disk": the folder.</summary>
+    public string? Folder { get; set; }
+
+    /// <summary>Also POST each anchor here as JSON: a transparency log, or another organisation keeping a copy.</summary>
+    public string? WebhookUrl { get; set; }
+
+    /// <summary>
+    /// An ECDSA P-256 private key (PEM) to sign with, from a secret store or KMS export. Without it a key is made once and
+    /// kept in the control database, encrypted with the data protection keys.
+    /// </summary>
+    public string? SigningKeyPem { get; set; }
 }
 
 public sealed class LakeOptions

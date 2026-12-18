@@ -230,17 +230,21 @@ Turn on **Require an authenticator for data** where accounts need MFA.
 | **Streams** | Watch consumer-group lag in the studio (**Streams**, or `GET /streams/groups`). Lag that keeps growing means consumers are too few or failing. **Check chain** on a topic (or `/verify`) belongs in the same schedule as the audit check. Retention keeps topics' size in hand; a topic kept forever grows forever. |
 | **Kafka listener** | Give it TLS outside a private network. Each server needs its own `NodeId` and advertised name, reachable by clients. Kafka keys are checked again every minute, so a revoked key's connections close within a minute. |
 | **Dropped tables** | Restorable for `DroppedTableDays`, then their rows are deleted. They can still be rebuilt from the audit log. |
-| **Erasing data** | The audit log keeps every row's history for as long as the project exists, which is what makes the check and recovery work. Deleting a row does not remove its history. If you must erase someone's data entirely, today that means deleting the project; plan for it in what you store. |
+| **Erasing data** | Deleting a row keeps its history; **erasing** it (`POST /erase`, or **Erase…** in the row's drawer) removes the row and the data in its audit entries for good, and the chain still verifies. Backups taken earlier keep the data until they expire, so set `Backups:KeepDays` to what your erasure promise allows. |
+| **Backups** | Each project is backed up daily and every backup is read back and checked (**Settings → Backups**). Turn on PostgreSQL's own point-in-time recovery as well, and rehearse a restore ([DEPLOYMENT.md](DEPLOYMENT.md#backups-and-point-in-time-recovery)). |
+| **Approvals that don't wait forever** | Set who is told about new proposals and how soon they are reminded under **Rules & safety**. Proposals lapse after `ProposalLifetimeHours` (default a week), so a forgotten one never applies months later. |
+| **Watching agents** | **Agent activity** shows each agent's reads and changes. Give agent keys an expiry and a daily write budget; a key far over its usual rate is paused automatically, and **Stop all agents** (under **Rules & safety**) stops every one at once. |
+| **Telemetry** | Point `OTEL_EXPORTER_OTLP_ENDPOINT` at your collector; alert on `anchorbase.writes.refused` rising and on failed audit checks. |
 
 ## 6. Known gaps
 
 Things to know before promising them to anyone:
 
-- **Regions aren't locked to organisations.** Any organisation can create a project in, or move one to, any region of the deployment. For a dedicated region or a residency promise, today that is enforced by who has access, not by Anchorbase. Planned: allowed regions per organisation, and regions reserved for named organisations.
-- **A database doesn't know its region.** A server misconfigured with the wrong region name for its database would serve it. Planned: the database records its region on first start, and a server configured differently refuses to start.
+- **Database servers are registered, not created.** Anchorbase places projects on servers you register; it doesn't create cloud servers, and a project stays on the server it was made on.
 - **One project, one primary.** A single project can't be spread across database servers.
-- **App sign-in:** no phone sign-in; row rules are owner-based, not arbitrary SQL policies; storage files aren't covered by row rules.
-- **Functions:** JavaScript only, no npm packages.
+- **App sign-in:** no phone sign-in; policies are filters over the row, the user and their claims, not arbitrary SQL.
+- **Functions:** a JavaScript sandbox, not Node: TypeScript is compiled without type checks, and npm packages must bundle into one file without Node's own modules.
+- **No independent security review yet.** Read [SECURITY.md](../SECURITY.md) for how to report a problem.
 - **Streams:** PostgreSQL rows, not Kafka's log files, so tens of thousands of messages a second per server, not millions. At least once, no transactions, no compaction, gzip only. See [STREAMS.md](STREAMS.md#what-it-is-not).
 - **SQL:** no SQL functions, triggers, extensions or `GRANT`.
 
@@ -255,6 +259,12 @@ Things to know before promising them to anyone:
 | `421` with an `endpoint` | The project lives in another region: call that address |
 | `403` "App users reach rows, GraphQL…" | An app user's token on an admin endpoint |
 | `403` with `mfa_required` | The project requires an authenticator and the user hasn't used one this session |
+| `403` with `quota` | The organisation's limit on projects, rows or file bytes is reached: see **Settings → Usage and limits** |
+| `403` with `region_not_allowed` | The organisation keeps its data in other regions |
+| `403` "This key has been paused" | The key was paused by a person or for going far over its usual rate: resume it under **Access** |
+| `423` "agents paused" | Someone pressed **Stop all agents** under **Rules & safety**; people and owner keys carry on |
+| `409` `part_of_change_set` | The change belongs to a change set, which is approved or rejected whole |
+| The server stops at start, "belongs to region" | `Anchorbase:Region` doesn't match the region recorded in the database: check the connection string |
 | "silver has no SQL access" | The database user may not create roles. Grant `CREATEROLE`, then turn silver off and on under Data layers |
 | Vector search is slow | pgvector isn't available: install or allow-list the `vector` extension and restart |
 | Emails don't arrive | No SMTP host: they are in the outbox (`/dev/outbox` in Development) |

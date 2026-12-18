@@ -23,7 +23,7 @@ public sealed class GoldRefresher(IServiceScopeFactory scopes, ChangeNotifier no
             var changed = notifier.AnySignal();
             try
             {
-                await RunOnceAsync(stoppingToken);
+                await RunOnceAsync(stoppingToken, _sweep.Next());
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
@@ -43,10 +43,16 @@ public sealed class GoldRefresher(IServiceScopeFactory scopes, ChangeNotifier no
         }
     }
 
-    public async Task RunOnceAsync(CancellationToken ct)
+    private readonly Sweep _sweep = new(Sweep.Default);
+
+    /// <summary>A pass over every project database, or (changedSince) those of projects changed since then.</summary>
+    public async Task RunOnceAsync(CancellationToken ct, DateTime? changedSince = null)
     {
         var region = options.Value.Region;
-        await databases.ForEachAsync(async db =>
+        Func<Func<AnchorDb, Task>, Task> each = changedSince is { } since
+            ? work => databases.ForEachChangedAsync(notifier, since, work, ct)
+            : work => databases.ForEachAsync(work, ct);
+        await each(async db =>
         {
             var behind = await (from v in db.GoldViews.AsNoTracking()
                                 join p in db.Projects.AsNoTracking() on v.ProjectId equals p.Id
@@ -57,6 +63,6 @@ public sealed class GoldRefresher(IServiceScopeFactory scopes, ChangeNotifier no
                 using var scope = scopes.CreateProjectScope(v.ProjectId);
                 await scope.ServiceProvider.GetRequiredService<GoldService>().RefreshAsync(v.ProjectId, v.Name, ct);
             }
-        }, ct);
+        });
     }
 }

@@ -28,7 +28,7 @@ public sealed record WebhookDto(
 
 public sealed record CreatedWebhook(WebhookDto Webhook, string Secret);
 
-public sealed class WebhookService(AnchorDb db, ProjectWriter writer, IOptions<AnchorOptions> options)
+public sealed class WebhookService(AnchorDb db, ProjectWriter writer, IOptions<AnchorOptions> options, Security.SecretBox secrets)
 {
     public async Task<IReadOnlyList<WebhookDto>> ListAsync(string projectId, CancellationToken ct) =>
         (await db.Webhooks.AsNoTracking().Where(w => w.ProjectId == projectId).OrderBy(w => w.CreatedAt).ToListAsync(ct))
@@ -48,7 +48,7 @@ public sealed class WebhookService(AnchorDb db, ProjectWriter writer, IOptions<A
                 ProjectId = projectId,
                 Url = url,
                 Collections = collections is { Count: > 0 } ? string.Join(',', collections) : null,
-                Secret = secret,
+                Secret = secrets.Protect(secret), // Encrypted at rest; shown to the owner once, now.
                 // Start from now: a new webhook is not sent the project's whole history.
                 LastSeq = scope.Project.LastSeq + 1,
                 CreatedAt = Clock.Now(),
@@ -115,7 +115,7 @@ public sealed class WebhookService(AnchorDb db, ProjectWriter writer, IOptions<A
 /// </summary>
 public sealed class WebhookDispatcher(
     IServiceScopeFactory scopes, ProjectDatabases databases, ChangeNotifier notifier, IHttpClientFactory httpFactory,
-    IOptions<AnchorOptions> options, ILogger<WebhookDispatcher> log) : BackgroundService
+    IOptions<AnchorOptions> options, Security.SecretBox secrets, ILogger<WebhookDispatcher> log) : BackgroundService
 {
     public const string HttpClientName = "webhooks";
     private const int BatchSize = 100, MaxFailures = 20;
@@ -245,7 +245,7 @@ public sealed class WebhookDispatcher(
             {
                 Content = new StringContent(body, Encoding.UTF8, "application/json"),
             };
-            req.Headers.Add("X-Anchorbase-Signature", WebhookService.Sign(hook.Secret, timestamp, body));
+            req.Headers.Add("X-Anchorbase-Signature", WebhookService.Sign(secrets.Unprotect(hook.Secret), timestamp, body));
             req.Headers.Add("X-Anchorbase-Webhook", hook.Id);
             req.Headers.Add("X-Anchorbase-Delivery", deliveryId);
             var client = httpFactory.CreateClient(HttpClientName);

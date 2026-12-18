@@ -14,8 +14,14 @@ using Microsoft.Extensions.Options;
 using ModelContextProtocol.Protocol;
 
 var builder = WebApplication.CreateBuilder(args);
+builder.AddAnchorbaseTelemetry(); // OpenTelemetry, when OTEL_EXPORTER_OTLP_ENDPOINT is set.
+
+// Outbound calls to addresses people supply: checked again as each connection is made, and never redirected.
+static HttpMessageHandler Guarded(IServiceProvider sp) =>
+    Anchorbase.Api.A2a.NetworkGuard.Handler(sp.GetRequiredService<IOptions<AnchorOptions>>().Value);
 
 builder.Services.Configure<AnchorOptions>(builder.Configuration.GetSection("Anchorbase"));
+Anchorbase.Api.Security.WebHardening.AddProxy(builder.Services, builder.Configuration.GetSection("Anchorbase:Proxy").Get<ProxyOptions>() ?? new());
 
 // Each project's data lives in a database of its own (or, for older projects, the region's own). A request about a
 // project (ProjectScope, set right after routing) gets that project's database; anything else gets the region's.
@@ -43,6 +49,7 @@ builder.Services.AddScoped<Anchorbase.Api.Regions.ControlPlane>();
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddSingleton(PackCatalog.LoadEmbedded());
 builder.Services.AddScoped<ProjectWriter>();
+builder.Services.AddSingleton<QuotaService>();
 builder.Services.AddScoped<RecordService>();
 builder.Services.AddScoped<IntegrityService>();
 builder.Services.AddScoped<ProposalService>();
@@ -72,7 +79,7 @@ builder.Services.AddScoped<SchemaService>();
 builder.Services.AddScoped<TableRecovery>();
 builder.Services.AddScoped<SqlEditor>();
 builder.Services.AddScoped<Anchorbase.Api.Auth.AppAuthService>();
-builder.Services.AddHttpClient(Anchorbase.Api.Auth.AppAuthService.HttpClientName, c => c.Timeout = TimeSpan.FromSeconds(20));
+builder.Services.AddHttpClient(Anchorbase.Api.Auth.AppAuthService.HttpClientName, c => c.Timeout = TimeSpan.FromSeconds(20)).ConfigurePrimaryHttpMessageHandler(Guarded);
 builder.Services.AddScoped<Anchorbase.Api.Functions.FunctionService>();
 // Jobs: functions run later, at a time, or on their schedule, with retries and a limit on how many run at once.
 builder.Services.AddScoped<Anchorbase.Api.Functions.JobService>();
@@ -82,7 +89,7 @@ builder.Services.AddSingleton<Anchorbase.Api.Functions.FunctionScheduler>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<Anchorbase.Api.Functions.FunctionScheduler>());
 // Functions' fetch: no redirects followed (a redirect could lead to an address the network guard would refuse).
 builder.Services.AddHttpClient(Anchorbase.Api.Functions.FunctionService.HttpClientName, c => c.Timeout = TimeSpan.FromSeconds(30))
-    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false });
+    .ConfigurePrimaryHttpMessageHandler(Guarded);
 builder.Services.AddSingleton<DroppedTablePurger>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<DroppedTablePurger>());
 builder.Services.AddScoped<Anchorbase.Api.Vectors.VectorService>();
@@ -106,8 +113,9 @@ builder.Services.AddScoped<Anchorbase.Api.Regions.OrgGold>();
 builder.Services.AddHttpClient(Anchorbase.Api.Regions.RegionClient.HttpClientName);
 builder.Services.AddScoped<Anchorbase.Api.Accounts.AccountService>();
 builder.Services.AddScoped<Anchorbase.Api.Accounts.SsoService>();
+builder.Services.AddSingleton<Anchorbase.Api.Accounts.DomainTxtLookup>();
 builder.Services.AddSingleton<Anchorbase.Api.Accounts.EmailSender>();
-builder.Services.AddHttpClient(Anchorbase.Api.Accounts.SsoService.HttpClientName);
+builder.Services.AddHttpClient(Anchorbase.Api.Accounts.SsoService.HttpClientName).ConfigurePrimaryHttpMessageHandler(Guarded);
 
 // Encrypts SSO client secrets, the SSO state cookie and silver passwords. The keys live in the control plane, so
 // every server in every region can read what another wrote. Set Anchorbase:KeysFolder to keep them on disk instead.
@@ -125,6 +133,14 @@ if (builder.Configuration["Anchorbase:KeysCertificatePath"] is { Length: > 0 } c
 builder.Services.AddRateLimiter(o =>
 {
     o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    // Every key (or person, or address) gets its own budget across the whole API, so one runaway agent cannot starve the rest.
+    o.GlobalLimiter = Anchorbase.Api.Security.WebHardening.PerKey();
+    o.OnRejected = async (context, ct) =>
+    {
+        context.HttpContext.Response.Headers.RetryAfter = "60";
+        Anchorbase.Api.Infrastructure.Telemetry.RateLimited.Add(1);
+        await context.HttpContext.Response.WriteAsJsonAsync(new { error = "rate_limited", message = "Too many requests from this key. Try again in a minute." }, ct);
+    };
     o.AddPolicy("auth", http => System.Threading.RateLimiting.RateLimitPartition.GetFixedWindowLimiter(
         http.Connection.RemoteIpAddress?.ToString() ?? "local",
         _ => new System.Threading.RateLimiting.FixedWindowRateLimiterOptions
@@ -146,6 +162,27 @@ builder.Services.AddRateLimiter(o =>
             : http.Request.Cookies[Anchorbase.Api.Accounts.AccountService.CookieName] ?? http.Connection.RemoteIpAddress?.ToString() ?? "local",
         _ => new System.Threading.RateLimiting.FixedWindowRateLimiterOptions { PermitLimit = 20, Window = TimeSpan.FromMinutes(1) }));
 });
+builder.Services.AddSingleton<Anchorbase.Api.Security.SecretBox>();
+// Governance: approval policies, who may approve, notifications, the agents' kill switch; and what agents read.
+builder.Services.AddScoped<GovernanceService>();
+builder.Services.AddScoped<UndoService>();
+builder.Services.AddScoped<ErasureService>();
+builder.Services.AddSingleton<AnchorKeys>();
+builder.Services.AddScoped<AnchorService>();
+builder.Services.AddScoped<BranchService>();
+builder.Services.AddSingleton<BackupStore>();
+builder.Services.AddScoped<BackupService>();
+builder.Services.AddAnchorbaseHealth();
+builder.Services.AddHostedService<DatabaseMaintenance>();
+builder.Services.AddSingleton<KeyMeter>();
+builder.Services.AddSingleton<ReadLog>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<ReadLog>());
+builder.Services.AddSingleton<Notifier>();
+builder.Services.AddHttpClient(Notifier.HttpClientName, c => c.Timeout = TimeSpan.FromSeconds(15)).ConfigurePrimaryHttpMessageHandler(Guarded);
+builder.Services.AddSingleton<GovernanceWorker>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<GovernanceWorker>());
+builder.Services.AddSingleton<AuditForwarder>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<AuditForwarder>());
 builder.Services.AddSingleton<ChangeNotifier>();
 builder.Services.AddSingleton<WriteBatcher>();
 // Streams: topics of messages, Kafka-style, kept in the project's database.
@@ -163,13 +200,15 @@ builder.Services.AddSingleton<Anchorbase.Api.Kafka.KafkaCoordinator>();
 builder.Services.AddSingleton<Anchorbase.Api.Kafka.KafkaServer>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<Anchorbase.Api.Kafka.KafkaServer>());
 builder.Services.AddMemoryCache();
+// A machine-readable description of the API at /openapi/v1.json, for SDKs, clients and tools.
+builder.Services.AddOpenApi();
 builder.Services.AddSingleton<ClusterBus>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<ClusterBus>());
 builder.Services.AddSingleton<RealtimeHub>();
 builder.Services.AddSingleton<WebhookDispatcher>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<WebhookDispatcher>());
-builder.Services.AddHttpClient(HandoffService.HttpClientName);
-builder.Services.AddHttpClient(WebhookDispatcher.HttpClientName);
+builder.Services.AddHttpClient(HandoffService.HttpClientName).ConfigurePrimaryHttpMessageHandler(Guarded);
+builder.Services.AddHttpClient(WebhookDispatcher.HttpClientName).ConfigurePrimaryHttpMessageHandler(Guarded);
 
 builder.Services.ConfigureHttpJsonOptions(o =>
     o.SerializerOptions.DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull);
@@ -196,24 +235,20 @@ using (var scope = app.Services.CreateScope())
     var control = scope.ServiceProvider.GetRequiredService<ControlDb>();
     SchemaUpgrader.Upgrade(regional, "regional", SchemaUpgrader.Regional);
     SchemaUpgrader.Upgrade(control, "control", SchemaUpgrader.Control);
+    RegionGuard.Check(regional, region, "The region's database"); // A server pointed at another region's database stops here.
     var vectorLog = scope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("Anchorbase.Vectors");
     Anchorbase.Api.Vectors.VectorService.PgVectorReady = await Anchorbase.Api.Silver.SilverService.EnsurePgVectorAsync(regional, vectorLog);
 
-    // The home database, then every project's own: the same upgrades, partitions and directory entries in each.
+    // The home database now; every project's own database in the background (DatabaseMaintenance), and each is
+    // upgraded the first time it is used anyway, so a region with many projects starts serving at once.
     var databases = scope.ServiceProvider.GetRequiredService<ProjectDatabases>();
-    foreach (var connection in await databases.ConnectionsAsync(CancellationToken.None))
-    {
-        await using var db = new AnchorDb(ProjectDatabases.Options(connection));
-        if (connection != databases.Home)
-        {
-            SchemaUpgrader.Upgrade(db, "regional", SchemaUpgrader.Regional);
-            await Anchorbase.Api.Silver.SilverService.EnsurePgVectorAsync(db, vectorLog);
-        }
-
-        await Anchorbase.Api.Regions.ControlPlane.SyncLocalAsync(db, control, region, CancellationToken.None);
-        await Partitions.EnsureAllAsync(db, CancellationToken.None);
-    }
+    await DatabaseMaintenance.MaintainAsync(databases.Home, databases.Home, control, region, scope.ServiceProvider.GetRequiredService<Anchorbase.Api.Security.SecretBox>(), vectorLog, CancellationToken.None);
 }
+
+// Behind a proxy that does TLS: the real client address and scheme, from the proxies the settings name only.
+if (app.Services.GetRequiredService<IOptions<AnchorOptions>>().Value.Proxy.Enabled) app.UseForwardedHeaders();
+if (!app.Environment.IsDevelopment()) app.UseHsts();
+app.Use(Anchorbase.Api.Security.WebHardening.HeadersAsync);
 
 // ApiError thrown anywhere becomes a JSON error with its status.
 app.Use(async (http, next) =>
@@ -247,7 +282,15 @@ app.Use(async (http, next) =>
 {
     var scope = http.RequestServices.GetRequiredService<ProjectScope>();
     if (http.GetRouteValue("projectId") is string projectId) scope.ProjectId = projectId;
-    else if (KeyAuthMiddleware.ReadToken(http.Request) is { } token && !token.StartsWith("eyJ", StringComparison.Ordinal) && !token.StartsWith("pk_", StringComparison.Ordinal))
+    else if (KeyAuthMiddleware.ReadToken(http.Request) is { } oauth && Anchorbase.Api.Mcp.McpOAuth.ReadAccess(http, oauth) is { } granted)
+    {
+        scope.ProjectId = granted.ProjectId; // An OAuth access token names its project itself.
+    }
+    else if (KeyAuthMiddleware.ReadToken(http.Request) is { } appToken && appToken.StartsWith("eyJ", StringComparison.Ordinal))
+    {
+        scope.ProjectId = Anchorbase.Api.Auth.AppAuthService.ProjectOfToken(appToken); // An app user's token names its project; it is checked later.
+    }
+    else if (KeyAuthMiddleware.ReadToken(http.Request) is { } token)
     {
         var hash = Keys.Hash(token);
         scope.ProjectId = await http.RequestServices.GetRequiredService<ControlDb>().KeyDirectory.AsNoTracking()
@@ -257,9 +300,20 @@ app.Use(async (http, next) =>
     await next(http);
 });
 
+// Browser apps on the websites a project allows (CORS), answered before keys are checked: preflights carry none.
+app.Use(Anchorbase.Api.Security.Cors.MiddlewareAsync);
 app.UseMiddleware<KeyAuthMiddleware>();
 app.UseRateLimiter();
+// Writes sent with an Idempotency-Key happen once; a retry gets the first answer.
+app.Use(Anchorbase.Api.Infrastructure.Idempotency.MiddlewareAsync);
 app.MapAnchorbaseApi();
+app.MapGovernance();
+app.MapAnchorbaseHealth();
+app.MapMcpOAuth();
+app.MapBranches();
+app.MapBackups();
+app.MapCapacity();
+app.MapSearch();
 app.MapPlatformApi();
 app.MapLayers();
 app.MapSchema();
@@ -273,6 +327,7 @@ Anchorbase.Api.Accounts.AccountApi.MapAccounts(app);
 Anchorbase.Api.Graph.GraphApi.MapGraphQL(app);
 app.MapA2a();
 app.MapMcp("/mcp");
+app.MapOpenApi();
 
 app.Run();
 

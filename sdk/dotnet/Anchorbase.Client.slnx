@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="Anchorbase.Client/Anchorbase.Client.csproj" />
+  <Project Path="Anchorbase.Client.Tests/Anchorbase.Client.Tests.csproj" />
+</Solution>

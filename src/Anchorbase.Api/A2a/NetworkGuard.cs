@@ -39,6 +39,38 @@ public static class NetworkGuard
         return uri;
     }
 
+    /// <summary>
+    /// The handler for every outbound client that calls addresses people supply (webhooks, remote agents, functions'
+    /// fetch, sign-in providers). Checking a name before the call is not enough: it can resolve to a public address for the
+    /// check and a private one a moment later, or redirect there. So the address is checked again as the connection is
+    /// made, on the very IP connected to, and redirects are never followed.
+    /// </summary>
+    public static SocketsHttpHandler Handler(AnchorOptions options) => new()
+    {
+        AllowAutoRedirect = false,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+        ConnectCallback = async (context, ct) =>
+        {
+            var host = context.DnsEndPoint.Host;
+            var addresses = IPAddress.TryParse(host, out var literal) ? [literal] : await Dns.GetHostAddressesAsync(host, ct);
+            var allowed = options.AllowPrivateNetworkTargets ? addresses : addresses.Where(a => !IsPrivate(a)).ToArray();
+            if (allowed.Length == 0)
+                throw new HttpRequestException($"'{host}' points at a private or local network address, which this deployment does not call.");
+
+            var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            try
+            {
+                await socket.ConnectAsync(allowed, context.DnsEndPoint.Port, ct);
+                return new NetworkStream(socket, ownsSocket: true);
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        },
+    };
+
     public static bool IsPrivate(IPAddress ip)
     {
         if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
@@ -52,9 +84,12 @@ public static class NetworkGuard
                    || (b[0] == 172 && b[1] >= 16 && b[1] <= 31)
                    || (b[0] == 192 && b[1] == 168)
                    || (b[0] == 169 && b[1] == 254)
-                   || (b[0] == 100 && b[1] >= 64 && b[1] <= 127);
+                   || (b[0] == 100 && b[1] >= 64 && b[1] <= 127)
+                   || b[0] >= 224; // Multicast, reserved and broadcast.
+
         }
 
-        return ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6UniqueLocal || ip.Equals(IPAddress.IPv6None);
+        return ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6UniqueLocal || ip.IsIPv6Multicast
+               || ip.Equals(IPAddress.IPv6None) || ip.Equals(IPAddress.IPv6Any);
     }
 }

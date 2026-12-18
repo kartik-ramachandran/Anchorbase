@@ -1,0 +1,47 @@
+# Azure: AKS, Azure Database for PostgreSQL (Flexible Server), and Blob storage, all in the same Azure region.
+#
+#   helm install anchorbase deploy/helm/anchorbase -f deploy/helm/anchorbase/examples/values-azure.yaml
+#
+# Replace every <...>. Better still, keep the secrets out of this file: create a Secret with the same keys (by hand,
+# or from Key Vault with the Secrets Store CSI driver or External Secrets) and set existingSecret.
+# The PostgreSQL admin login is a member of azure_pg_admin, which gives it CREATEDB and CREATEROLE. Allow the
+# vector extension on the server (azure.extensions = VECTOR) for HNSW indexes.
+
+replicaCount: 2
+
+config:
+  Anchorbase__Region: australia-east
+  Anchorbase__Cloud: azure
+  Anchorbase__PublicUrl: https://anchorbase.example.com
+  Anchorbase__Blobs__Provider: azure
+  Anchorbase__Blobs__AzureContainer: anchorbase
+  Anchorbase__Proxy__Enabled: "true"
+  Anchorbase__Proxy__KnownNetworks__0: 10.224.0.0/12
+
+secrets:
+  ConnectionStrings__Anchorbase: Host=<server>.postgres.database.azure.com;Database=anchorbase;Username=anchorbase;Password=<password>;SSL Mode=Require
+  Anchorbase__AdminKey: <long random string>
+  Anchorbase__SigningKey: <long random string>
+  # A storage account in the same region. The container is created if missing.
+  Anchorbase__Blobs__AzureConnectionString: DefaultEndpointsProtocol=https;AccountName=<account>;AccountKey=<key>;EndpointSuffix=core.windows.net
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-body-size: "100m"
+  hosts:
+    - host: anchorbase.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: anchorbase-tls
+      hosts:
+        - anchorbase.example.com
+
+podDisruptionBudget:
+  enabled: true

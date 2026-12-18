@@ -4,20 +4,26 @@ using Anchorbase.Api.Domain;
 using Anchorbase.Api.Infrastructure;
 using Anchorbase.Api.Security;
 using Anchorbase.Api.Services;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 
 namespace Anchorbase.Api.Accounts;
 
-public sealed record UserDto(string Id, string Email, string Name, bool EmailVerified, bool HasPassword, DateTime CreatedAt)
+public sealed record UserDto(string Id, string Email, string Name, bool EmailVerified, bool HasPassword, DateTime CreatedAt, bool MfaEnabled)
 {
-    public static UserDto From(User u) => new(u.Id, u.Email, u.Name, u.EmailVerifiedAt is not null, u.PasswordHash is not null, u.CreatedAt);
+    public static UserDto From(User u) => new(u.Id, u.Email, u.Name, u.EmailVerifiedAt is not null, u.PasswordHash is not null, u.CreatedAt, u.MfaEnabled);
 }
 
-public sealed record OrgDto(string Id, string Name, string Slug, string Role, bool SsoEnabled, bool SsoEnforced, IReadOnlyList<string> SsoDomains)
+public sealed record OrgDto(string Id, string Name, string Slug, string Role, bool SsoEnabled, bool SsoEnforced, IReadOnlyList<string> SsoDomains,
+    IReadOnlyList<string> SsoVerifiedDomains)
 {
     public static OrgDto From(Organization o, string role) =>
-        new(o.Id, o.Name, o.Slug, role, o.SsoEnabled, o.SsoEnforced, Domains(o.SsoDomains));
+        new(o.Id, o.Name, o.Slug, role, o.SsoEnabled, o.SsoEnforced, Domains(o.SsoDomains), Verified(o));
+
+    /// <summary>The listed domains the organisation has proved it controls: the only ones that sign anyone in.</summary>
+    public static IReadOnlyList<string> Verified(Organization o) =>
+        Domains(o.SsoVerifiedDomains).Where(d => Domains(o.SsoDomains).Contains(d, StringComparer.OrdinalIgnoreCase)).ToList();
 
     public static IReadOnlyList<string> Domains(string? s) =>
         (s ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -40,8 +46,78 @@ public sealed record SessionUser(User User, UserSession Session);
 /// is single-use, short-lived and stored only as a hash. Sign-in failures never say whether the email exists.
 /// </summary>
 public sealed partial class AccountService(ControlDb db, EmailSender email, AdminService admin, ProjectWriter writer, IOptions<AnchorOptions> options,
-    Regions.RegionClient regions)
+    Regions.RegionClient regions, Microsoft.AspNetCore.DataProtection.IDataProtectionProvider protection)
 {
+    private Microsoft.AspNetCore.DataProtection.IDataProtector Mfa => protection.CreateProtector("Anchorbase.Accounts.Mfa.v1");
+
+    // ---------------------------------------------------------------- A second factor (an authenticator app)
+
+    /// <summary>Starts setting up an authenticator: a new secret, kept aside until a first code proves the app has it.</summary>
+    public async Task<object> MfaSetupAsync(SessionUser who, CancellationToken ct)
+    {
+        var user = await db.Users.SingleAsync(u => u.Id == who.User.Id, ct);
+        var secret = Auth.Totp.NewSecret();
+        user.MfaPendingProtected = Mfa.Protect(secret);
+        await db.SaveChangesAsync(ct);
+        return new { secret, uri = Auth.Totp.Uri(secret, user.Email, "Anchorbase") };
+    }
+
+    public async Task<UserDto> MfaEnableAsync(SessionUser who, string? code, CancellationToken ct)
+    {
+        var user = await db.Users.SingleAsync(u => u.Id == who.User.Id, ct);
+        if (user.MfaPendingProtected is null) throw new ApiError(409, "no_setup", "Start setting up an authenticator first.");
+        if (!Auth.Totp.Check(Mfa.Unprotect(user.MfaPendingProtected), code)) throw new ApiError(422, "invalid_code", "That code is not right. Check the time on your phone, and try the newest code.");
+        user.MfaSecretProtected = user.MfaPendingProtected;
+        user.MfaPendingProtected = null;
+        // Other browsers signed in with a password alone: sign them out.
+        await db.Sessions.Where(s => s.UserId == user.Id && s.TokenHash != who.Session.TokenHash).ExecuteDeleteAsync(ct);
+        await Services.OrgAudit.AddForMemberAsync(db, user, "member.mfa_enabled", null, null, ct);
+        await db.SaveChangesAsync(ct);
+        return UserDto.From(user);
+    }
+
+    public async Task<UserDto> MfaDisableAsync(SessionUser who, string? code, CancellationToken ct)
+    {
+        var user = await db.Users.SingleAsync(u => u.Id == who.User.Id, ct);
+        if (user.MfaSecretProtected is null) return UserDto.From(user);
+        if (!Auth.Totp.Check(Mfa.Unprotect(user.MfaSecretProtected), code)) throw new ApiError(422, "invalid_code", "That code is not right.");
+        user.MfaSecretProtected = null;
+        await Services.OrgAudit.AddForMemberAsync(db, user, "member.mfa_disabled", null, null, ct);
+        await db.SaveChangesAsync(ct);
+        return UserDto.From(user);
+    }
+
+    /// <summary>A password was right and the account has a second factor: a short-lived ticket to finish with a code.</summary>
+    public Task<string> MfaChallengeAsync(User user, CancellationToken ct) =>
+        IssueTokenAsync("mfa_login", user.Email, user.Id, null, null, null, TimeSpan.FromMinutes(5), ct);
+
+    /// <summary>Finishes a sign-in with the authenticator's code. Wrong codes count towards the same lockout as wrong passwords.</summary>
+    public async Task<User> MfaCompleteAsync(string? ticket, string? code, CancellationToken ct)
+    {
+        var t = await FindTokenAsync(ticket, "mfa_login", ct) ?? throw new ApiError(401, "mfa_expired", "That sign-in took too long. Start again.");
+        var user = await db.Users.SingleAsync(u => u.Id == t.UserId, ct);
+        if (user.LockedUntil is { } until && until > Clock.Now())
+            throw new ApiError(429, "locked", "Too many wrong codes. Try again later.");
+        if (user.MfaSecretProtected is null || !Auth.Totp.Check(Mfa.Unprotect(user.MfaSecretProtected), code))
+        {
+            user.FailedLogins += 1;
+            if (user.FailedLogins >= MaxFailures)
+            {
+                user.LockedUntil = Clock.Now().Add(LockFor);
+                user.FailedLogins = 0;
+                t.UsedAt = Clock.Now();
+            }
+
+            await db.SaveChangesAsync(ct);
+            throw new ApiError(401, "invalid_code", "That code is not right.");
+        }
+
+        t.UsedAt = Clock.Now();
+        user.FailedLogins = 0;
+        await db.SaveChangesAsync(ct);
+        return user;
+    }
+
     public const string CookieName = "ab_session";
     public static readonly TimeSpan SessionLife = TimeSpan.FromDays(14);
     private const int MaxFailures = 5;
@@ -140,12 +216,14 @@ public sealed partial class AccountService(ControlDb db, EmailSender email, Admi
         if (!Passwords.Verify(password ?? "", user.PasswordHash))
         {
             user.FailedLogins += 1;
-            if (user.FailedLogins >= MaxFailures)
+            var locked = user.FailedLogins >= MaxFailures;
+            if (locked)
             {
                 user.LockedUntil = Clock.Now().Add(LockFor);
                 user.FailedLogins = 0;
             }
 
+            await Services.OrgAudit.AddForMemberAsync(db, user, locked ? "member.locked_out" : "member.sign_in_failed", "wrong password", null, ct);
             await db.SaveChangesAsync(ct);
             throw new ApiError(401, "invalid_login", user.PasswordHash is null ? "This account signs in with SSO. Use “Continue with SSO”, or reset your password to add one." : wrong);
         }
@@ -171,6 +249,7 @@ public sealed partial class AccountService(ControlDb db, EmailSender email, Admi
         });
         var tracked = await db.Users.SingleAsync(u => u.Id == user.Id, ct);
         tracked.LastLoginAt = Clock.Now();
+        await Services.OrgAudit.AddForMemberAsync(db, user, "member.signed_in", method, null, ct);
         await db.SaveChangesAsync(ct);
         return token;
     }
@@ -310,9 +389,9 @@ public sealed partial class AccountService(ControlDb db, EmailSender email, Admi
         if (!addr.Contains('@')) return null;
         var domain = DomainOf(addr);
         var candidates = await db.Organizations.AsNoTracking()
-            .Where(o => o.SsoDomains != null && o.SsoDomains.Contains(domain))
+            .Where(o => o.SsoVerifiedDomains != null && o.SsoVerifiedDomains.Contains(domain))
             .ToListAsync(ct);
-        return candidates.FirstOrDefault(o => o.SsoEnabled && OrgDto.Domains(o.SsoDomains).Contains(domain, StringComparer.OrdinalIgnoreCase));
+        return candidates.FirstOrDefault(o => o.SsoEnabled && OrgDto.Verified(o).Contains(domain, StringComparer.OrdinalIgnoreCase));
     }
 
     public async Task<IReadOnlyList<OrgDto>> MyOrgsAsync(string userId, CancellationToken ct)
@@ -331,6 +410,7 @@ public sealed partial class AccountService(ControlDb db, EmailSender email, Admi
         var org = NewOrg(name.Trim());
         db.Organizations.Add(org);
         db.Memberships.Add(new Membership { OrganizationId = org.Id, UserId = who.User.Id, Role = OrgRoles.Owner, CreatedAt = Clock.Now() });
+        Services.OrgAudit.Add(db, org.Id, who.User.Id, who.User.Name, "org.created", detail: org.Name);
         await db.SaveChangesAsync(ct);
         return OrgDto.From(org, OrgRoles.Owner);
     }
@@ -385,6 +465,8 @@ public sealed partial class AccountService(ControlDb db, EmailSender email, Admi
             : $"{baseUrl}/login?invite={Uri.EscapeDataString(token)}";
         await email.SendAsync(addr, $"{who.User.Name} invited you to {org.Name} on Anchorbase",
             $"Hi,\n\n{who.User.Name} invited you to join {org.Name} on Anchorbase as {role}.\n\n{link}\n\nThe invitation works once, for 7 days.", link, ct);
+        Services.OrgAudit.Add(db, orgId, who.User.Id, who.User.Name, "member.invited", addr, $"as {role}");
+        await db.SaveChangesAsync(ct);
         return new InviteDto(addr, role, who.User.Name, Clock.Now().AddDays(7));
     }
 
@@ -398,6 +480,7 @@ public sealed partial class AccountService(ControlDb db, EmailSender email, Admi
         t.UsedAt = Clock.Now();
         var user = await db.Users.SingleAsync(u => u.Id == who.User.Id, ct);
         user.EmailVerifiedAt ??= Clock.Now();
+        Services.OrgAudit.Add(db, t.OrganizationId!, who.User.Id, who.User.Name, "member.joined", who.User.Email, $"as {t.Role ?? OrgRoles.Member}");
         await db.SaveChangesAsync(ct);
         var org = await db.Organizations.SingleAsync(o => o.Id == t.OrganizationId, ct);
         return OrgDto.From(org, t.Role ?? OrgRoles.Member);
@@ -414,9 +497,10 @@ public sealed partial class AccountService(ControlDb db, EmailSender email, Admi
             throw new ApiError(403, "forbidden", "Only an owner can make or change an owner.");
         if (m.Role == OrgRoles.Owner && role != OrgRoles.Owner && await OwnerCountAsync(orgId, ct) == 1)
             throw new ApiError(409, "last_owner", "An organisation needs at least one owner.");
+        var u = await db.Users.AsNoTracking().SingleAsync(x => x.Id == userId, ct);
+        Services.OrgAudit.Add(db, orgId, who.User.Id, who.User.Name, "member.role_changed", u.Email, $"{m.Role} → {role}");
         m.Role = role;
         await db.SaveChangesAsync(ct);
-        var u = await db.Users.AsNoTracking().SingleAsync(x => x.Id == userId, ct);
         return new MemberDto(u.Id, u.Email, u.Name, role, m.CreatedAt, u.LastLoginAt);
     }
 
@@ -430,6 +514,8 @@ public sealed partial class AccountService(ControlDb db, EmailSender email, Admi
         if (m.Role == OrgRoles.Owner && await OwnerCountAsync(orgId, ct) == 1)
             throw new ApiError(409, "last_owner", "An organisation needs at least one owner. Make someone else an owner first.");
         db.Memberships.Remove(m);
+        var gone = await db.Users.AsNoTracking().Where(x => x.Id == userId).Select(x => x.Email).SingleAsync(ct);
+        Services.OrgAudit.Add(db, orgId, who.User.Id, who.User.Name, self ? "member.left" : "member.removed", gone, $"was {m.Role}");
         await db.SaveChangesAsync(ct);
     }
 
@@ -472,30 +558,42 @@ public sealed partial class AccountService(ControlDb db, EmailSender email, Admi
     /// A new project in the organisation, in this region or another one. Another region makes it there (its data never
     /// passes through here) and lists it in the shared directory.
     /// </summary>
-    public async Task<ProjectDto> CreateProjectAsync(SessionUser who, string orgId, string? name, string? region, CancellationToken ct)
+    public async Task<ProjectDto> CreateProjectAsync(SessionUser who, string orgId, string? name, string? region, CancellationToken ct, string? server = null)
     {
-        await RequireMemberAsync(who, orgId, manage: true, ct);
+        var (org, _) = await RequireMemberAsync(who, orgId, manage: true, ct);
         var actor = new Actor(who.User.Id, who.User.Name, "user");
-        if (string.IsNullOrWhiteSpace(region) || string.Equals(region.Trim(), options.Value.Region, StringComparison.OrdinalIgnoreCase))
-            return await admin.CreateOrgProjectAsync(actor, orgId, name ?? "", ct);
-        return await regions.CreateProjectAsync(region.Trim(), actor, orgId, name ?? "", ct);
+        var target = string.IsNullOrWhiteSpace(region) ? options.Value.Region : region.Trim();
+        // The organisation's limits: which regions its data may live in, and how many projects it may have.
+        if (Services.QuotaService.RegionProblem(org, target) is { } notHere) throw new ApiError(403, "region_not_allowed", notHere);
+        if (org.MaxProjects is { } most && await db.Directory.CountAsync(d => d.OrganizationId == orgId, ct) >= most)
+            throw new ApiError(403, "quota", $"{org.Name} may have at most {most} projects. Delete one, or ask for a higher limit.");
+        var created = string.Equals(target, options.Value.Region, StringComparison.OrdinalIgnoreCase)
+            ? await admin.CreateOrgProjectAsync(actor, orgId, name ?? "", ct, server)
+            : await regions.CreateProjectAsync(target, actor, orgId, name ?? "", ct);
+        Services.OrgAudit.Add(db, orgId, who.User.Id, who.User.Name, "project.created", created.Id, $"{created.Name} in {created.Region}");
+        await db.SaveChangesAsync(ct);
+        return created;
     }
 
     /// <summary>
     /// A signed-in member of the project's organisation, with what their role allows in this project, acting under
     /// their own name. Null when they are not in the organisation or have no access to this project.
     /// </summary>
-    public async Task<Principal?> MemberPrincipalAsync(SessionUser who, string projectId, CancellationToken ct)
+    public Task<Principal?> MemberPrincipalAsync(SessionUser who, string projectId, CancellationToken ct) =>
+        MemberPrincipalAsync(who.User, projectId, who.Session.Method is "password+totp" or "sso", ct);
+
+    /// <summary>The same, for a person known by their account alone (an OAuth grant they made earlier, say).</summary>
+    public async Task<Principal?> MemberPrincipalAsync(User user, string projectId, bool strong, CancellationToken ct)
     {
         var orgId = await db.Directory.AsNoTracking().Where(p => p.ProjectId == projectId).Select(p => p.OrganizationId).SingleOrDefaultAsync(ct);
         if (orgId is null) return null;
-        var membership = await db.Memberships.AsNoTracking().SingleOrDefaultAsync(m => m.OrganizationId == orgId && m.UserId == who.User.Id, ct);
+        var membership = await db.Memberships.AsNoTracking().SingleOrDefaultAsync(m => m.OrganizationId == orgId && m.UserId == user.Id, ct);
         if (membership is null) return null;
-        var row = await db.ProjectMembers.AsNoTracking().SingleOrDefaultAsync(m => m.ProjectId == projectId && m.UserId == who.User.Id, ct);
+        var row = await db.ProjectMembers.AsNoTracking().SingleOrDefaultAsync(m => m.ProjectId == projectId && m.UserId == user.Id, ct);
         var role = RoleIn(membership.Role, row);
         if (role == ProjectRoles.None) return null;
         var grants = ProjectRoles.GrantsFor(role, row is null ? null : Json.Read<List<Grant>>(row.GrantsJson));
-        return new Principal(who.User.Id, who.User.Name, PrincipalKind.User, projectId, grants, role, row?.CanApprove ?? false);
+        return new Principal(user.Id, user.Name, PrincipalKind.User, projectId, grants, role, row?.CanApprove ?? false, strongAuth: strong);
     }
 
     // ---------------------------------------------------------------- Who can do what in a project
@@ -592,9 +690,10 @@ public sealed partial class AccountService(ControlDb db, EmailSender email, Admi
         defaultRole = string.IsNullOrWhiteSpace(defaultRole) ? OrgRoles.Member : defaultRole.Trim().ToLowerInvariant();
         if (defaultRole is not (OrgRoles.Member or OrgRoles.Admin)) throw new ApiError(422, "invalid", "New SSO users join as member or admin.");
 
-        // A domain can belong to one organisation's SSO only.
-        var others = await db.Organizations.AsNoTracking().Where(o => o.Id != orgId && o.SsoDomains != null).ToListAsync(ct);
-        var taken = clean.Where(d => others.Any(o => OrgDto.Domains(o.SsoDomains).Contains(d))).ToList();
+        // A domain can belong to one organisation's SSO only: the one that proved it controls it. Listing a domain claims
+        // nothing until it is verified, so nobody can block a domain's real owner by listing it first.
+        var others = await db.Organizations.AsNoTracking().Where(o => o.Id != orgId && o.SsoVerifiedDomains != null).ToListAsync(ct);
+        var taken = clean.Where(d => others.Any(o => OrgDto.Verified(o).Contains(d))).ToList();
         if (taken.Count > 0) throw new ApiError(409, "domain_taken", $"{string.Join(", ", taken)} already signs in through another organisation.");
 
         // Owners keep a way in: enforcing SSO needs the owner's own address to be on one of the domains.
@@ -606,10 +705,50 @@ public sealed partial class AccountService(ControlDb db, EmailSender email, Admi
         tracked.SsoClientId = clientId!.Trim();
         if (protectedSecret is not null) tracked.SsoClientSecretProtected = protectedSecret;
         tracked.SsoDomains = string.Join(',', clean);
+        tracked.SsoDomainToken ??= Keys.New()[..32].Replace("_", "x").Replace("-", "y");
+        tracked.SsoVerifiedDomains = string.Join(',', OrgDto.Domains(tracked.SsoVerifiedDomains).Where(clean.Contains));
         tracked.SsoEnforced = enforced;
         tracked.SsoDefaultRole = defaultRole;
+        Services.OrgAudit.Add(db, orgId, who.User.Id, who.User.Name, "sso.updated", tracked.SsoIssuer,
+            $"domains {string.Join(", ", clean)}{(enforced ? "; required for everyone" : "")}{(protectedSecret is not null ? "; new client secret" : "")}");
         await db.SaveChangesAsync(ct);
         return OrgDto.From(tracked, role);
+    }
+
+    /// <summary>
+    /// Checks each listed domain's TXT record (<see cref="DomainProof"/>) and marks the ones that carry this organisation's
+    /// value as verified. Only then do they sign anyone in, or link existing accounts on them to the organisation.
+    /// </summary>
+    public async Task<object> VerifySsoDomainsAsync(SessionUser who, string orgId, DomainTxtLookup dns, CancellationToken ct)
+    {
+        var (_, role) = await RequireMemberAsync(who, orgId, manage: true, ct);
+        if (role != OrgRoles.Owner) throw new ApiError(403, "forbidden", "Only an owner can change single sign-on.");
+        var org = await db.Organizations.SingleAsync(o => o.Id == orgId, ct);
+        if (string.IsNullOrEmpty(org.SsoDomainToken)) throw new ApiError(409, "no_sso", "Set up single sign-on first.");
+        var verified = OrgDto.Domains(org.SsoVerifiedDomains).ToList();
+        var others = await db.Organizations.AsNoTracking().Where(o => o.Id != orgId && o.SsoVerifiedDomains != null).ToListAsync(ct);
+        var results = new List<object>();
+        foreach (var domain in OrgDto.Domains(org.SsoDomains))
+        {
+            if (verified.Contains(domain)) { results.Add(new { domain, verified = true }); continue; }
+            if (others.Any(o => OrgDto.Verified(o).Contains(domain)))
+            {
+                results.Add(new { domain, verified = false, problem = "Another organisation has already verified this domain." });
+                continue;
+            }
+
+            var txt = await dns.TxtAsync(DomainProof.RecordName(domain), ct);
+            var ok = txt.Any(t => t.Trim() == DomainProof.RecordValue(org.SsoDomainToken));
+            if (ok) verified.Add(domain);
+            results.Add(ok ? new { domain, verified = true }
+                : new { domain, verified = false, problem = $"No TXT record {DomainProof.RecordName(domain)} with the value {DomainProof.RecordValue(org.SsoDomainToken)} yet. DNS changes can take a few minutes." });
+        }
+
+        var newly = verified.Except(OrgDto.Domains(org.SsoVerifiedDomains)).ToList();
+        org.SsoVerifiedDomains = verified.Count == 0 ? null : string.Join(',', verified);
+        foreach (var d in newly) Services.OrgAudit.Add(db, orgId, who.User.Id, who.User.Name, "sso.domain_verified", d);
+        await db.SaveChangesAsync(ct);
+        return new { domains = results, organization = OrgDto.From(org, role) };
     }
 
     public async Task<OrgDto> ClearSsoAsync(SessionUser who, string orgId, CancellationToken ct)
@@ -617,8 +756,9 @@ public sealed partial class AccountService(ControlDb db, EmailSender email, Admi
         var (_, role) = await RequireMemberAsync(who, orgId, manage: true, ct);
         if (role != OrgRoles.Owner) throw new ApiError(403, "forbidden", "Only an owner can change single sign-on.");
         var org = await db.Organizations.SingleAsync(o => o.Id == orgId, ct);
-        org.SsoIssuer = org.SsoClientId = org.SsoClientSecretProtected = org.SsoDomains = null;
+        org.SsoIssuer = org.SsoClientId = org.SsoClientSecretProtected = org.SsoDomains = org.SsoVerifiedDomains = null;
         org.SsoEnforced = false;
+        Services.OrgAudit.Add(db, orgId, who.User.Id, who.User.Name, "sso.cleared");
         await db.SaveChangesAsync(ct);
         return OrgDto.From(org, role);
     }

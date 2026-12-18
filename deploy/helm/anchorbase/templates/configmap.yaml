@@ -1,0 +1,13 @@
+{{- include "anchorbase.validate" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "anchorbase.fullname" . }}
+  labels:
+    {{- include "anchorbase.labels" . | nindent 4 }}
+data:
+  {{- range $key, $value := .Values.config }}
+  {{- if not (kindIs "invalid" $value) }}
+  {{ $key }}: {{ $value | toString | quote }}
+  {{- end }}
+  {{- end }}

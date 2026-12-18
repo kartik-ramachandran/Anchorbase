@@ -28,11 +28,11 @@ var targets = new Dictionary<string, Target>
 {
     ["anchorbase"] = new Target(
         "Anchorbase",
-        $"{opts.AnchorbaseUrl}/v1/projects/{projectId}/collections/listings/records",
+        $"{opts.AnchorbaseUrl}/v1/projects/{projectId}/collections/invoices/records",
         req => req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ownerKey)),
     ["postgrest"] = new Target(
         "PostgREST (Supabase data API)",
-        $"{opts.PostgrestUrl}/listings",
+        $"{opts.PostgrestUrl}/invoices",
         req => { }),
 };
 
@@ -134,9 +134,9 @@ async Task<Result> RunAsync(Target target, string key, string scenario, bool pro
 HttpRequestMessage Build(string key, Target t, string scenario, Random rng)
 {
     var id = $"l{rng.Next(1, Rows + 1)}";
-    var suburb = $"suburb_{rng.Next(0, 200):000}";
-    var bedrooms = rng.Next(1, 7);
-    var price = rng.Next(200_000, 3_000_000);
+    var region = $"region_{rng.Next(0, 200):000}";
+    var lines = rng.Next(1, 7);
+    var amount = rng.Next(200_000, 3_000_000);
     var ab = key == "anchorbase";
 
     switch (scenario)
@@ -149,26 +149,26 @@ HttpRequestMessage Build(string key, Target t, string scenario, Random rng)
 
         case "filter":
             return new HttpRequestMessage(HttpMethod.Get, ab
-                ? $"{t.Url}?suburb={suburb}&bedrooms={bedrooms}&limit=50"
-                : $"{t.Url}?suburb=eq.{suburb}&bedrooms=eq.{bedrooms}&limit=50");
+                ? $"{t.Url}?region={region}&lines={lines}&limit=50"
+                : $"{t.Url}?region=eq.{region}&lines=eq.{lines}&limit=50");
 
         case "gold":
-            // A gold table (per-suburb aggregates over all 10 million listings), read one group at a time.
+            // A gold table (per-region aggregates over all 10 million invoices), read one group at a time.
             return new HttpRequestMessage(HttpMethod.Get,
-                $"{opts.AnchorbaseUrl}/v1/projects/{projectId}/gold/listings_by_suburb?suburb={suburb}&refresh=true");
+                $"{opts.AnchorbaseUrl}/v1/projects/{projectId}/gold/invoices_by_region?region={region}&refresh=true");
 
         case "bulk":
         {
             // 500 new rows in one request: a sync push for Anchorbase, an array insert for PostgREST. Both return the rows.
             var batch = Enumerable.Range(0, BulkRows).Select(_ => new Dictionary<string, object?>
             {
-                ["address"] = "1 Bulk Street", ["suburb"] = $"suburb_{rng.Next(0, 200):000}", ["price"] = rng.Next(200_000, 3_000_000),
-                ["bedrooms"] = rng.Next(1, 7), ["status"] = "active", ["listed_on"] = "2026-12-10",
+                ["customer"] = "Bulk Customer", ["region"] = $"region_{rng.Next(0, 200):000}", ["amount"] = rng.Next(200_000, 3_000_000),
+                ["lines"] = rng.Next(1, 7), ["status"] = "open", ["issued_on"] = "2026-12-10",
             }).ToList();
             if (ab)
             {
                 var push = new HttpRequestMessage(HttpMethod.Post, $"{opts.AnchorbaseUrl}/v1/projects/{projectId}/sync/push");
-                push.Content = Json(new { changes = batch.Select(row => new { collection = "listings", operation = "create", id = $"n{Guid.NewGuid():N}", data = row }) });
+                push.Content = Json(new { changes = batch.Select(row => new { collection = "invoices", operation = "create", id = $"n{Guid.NewGuid():N}", data = row }) });
                 return push;
             }
 
@@ -186,8 +186,8 @@ HttpRequestMessage Build(string key, Target t, string scenario, Random rng)
             var newId = $"n{Guid.NewGuid():N}";
             var row = new Dictionary<string, object?>
             {
-                ["address"] = "1 New Street", ["suburb"] = suburb, ["price"] = price, ["bedrooms"] = bedrooms,
-                ["status"] = "active", ["listed_on"] = "2026-12-09",
+                ["customer"] = "New Customer", ["region"] = region, ["amount"] = amount, ["lines"] = lines,
+                ["status"] = "open", ["issued_on"] = "2026-12-09",
             };
             var post = new HttpRequestMessage(HttpMethod.Post, t.Url);
             if (ab)
@@ -207,10 +207,10 @@ HttpRequestMessage Build(string key, Target t, string scenario, Random rng)
         case "update":
         {
             var patch = new HttpRequestMessage(HttpMethod.Patch, ab ? $"{t.Url}/{id}" : $"{t.Url}?id=eq.{id}");
-            if (ab) patch.Content = Json(new { data = new { price } });
+            if (ab) patch.Content = Json(new { data = new { amount } });
             else
             {
-                patch.Content = Json(new { price });
+                patch.Content = Json(new { amount });
                 patch.Headers.Add("Prefer", "return=representation");
             }
 

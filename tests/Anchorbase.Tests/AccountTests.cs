@@ -167,6 +167,14 @@ public sealed class AccountTests(TestHost host) : IClassFixture<TestHost>
 
     // ---------------------------------------------------------------- Single sign-on against a fake identity provider
 
+    private sealed class FakeDns : DomainTxtLookup
+    {
+        public readonly Dictionary<string, string> Records = new();
+
+        public override Task<IReadOnlyList<string>> TxtAsync(string name, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<string>>(Records.TryGetValue(name, out var v) ? [v] : []);
+    }
+
     private sealed class FakeIdp : HttpMessageHandler
     {
         public const string Issuer = "https://idp.test";
@@ -228,10 +236,19 @@ public sealed class AccountTests(TestHost host) : IClassFixture<TestHost>
     public async Task Sso_signs_people_in_through_their_identity_provider()
     {
         var idp = new FakeIdp();
+        var dns = new FakeDns();
         using var h = new TestHost
         {
-            ExtraServices = s => s.AddHttpClient(SsoService.HttpClientName).ConfigurePrimaryHttpMessageHandler(() => idp),
+            ExtraServices = s =>
+            {
+                s.AddHttpClient(SsoService.HttpClientName).ConfigurePrimaryHttpMessageHandler(() => idp);
+                s.AddSingleton<DomainTxtLookup>(dns);
+            },
         };
+
+        // Bob already has an account on acme.test, made before Acme set up single sign-on.
+        var bob = h.Browser();
+        (await bob.PostAsJsonAsync("/auth/signup", new { email = "bob@acme.test", password = Password, name = "Bob", organization = "Bob's" })).EnsureSuccessStatusCode();
 
         var owner = h.Browser();
         var signup = await owner.PostAsJsonAsync("/auth/signup", new { email = "boss@acme.test", password = Password, name = "Boss", organization = "Acme" });
@@ -245,6 +262,32 @@ public sealed class AccountTests(TestHost host) : IClassFixture<TestHost>
         var settings = await (await owner.GetAsync($"/v1/orgs/{orgId}/sso")).Json();
         Assert.True(settings["hasSecret"]!.GetValue<bool>());
         Assert.EndsWith("/auth/sso/callback", settings["redirectUri"]!.GetValue<string>());
+
+        // Listing a domain proves nothing: until a DNS record shows Acme controls acme.test, it signs nobody in.
+        Assert.Empty(settings["verifiedDomains"]!.AsArray());
+        Assert.False((await (await h.Browser().GetAsync("/auth/sso/check?email=alice@acme.test")).Json())["sso"]!.GetValue<bool>());
+        Assert.Equal(HttpStatusCode.OK, (await h.Browser().PostAsJsonAsync("/auth/login", new { email = "bob@acme.test", password = Password })).StatusCode);
+        var proof = settings["verification"]![0]!;
+        Assert.Equal("_anchorbase.acme.test", proof["name"]!.GetValue<string>());
+        var notYet = await (await owner.PostAsync($"/v1/orgs/{orgId}/sso/verify", null)).Json();
+        Assert.False(notYet["domains"]![0]!["verified"]!.GetValue<bool>());
+
+        // Someone else can list acme.test too (listing claims nothing), but cannot verify it without the DNS record.
+        var squatter = h.Browser();
+        var sq = await (await squatter.PostAsJsonAsync("/auth/signup", new { email = "mallory@evil.test", password = Password, name = "M", organization = "Evil" })).Json();
+        var evilOrg = sq["organizations"]![0]!["id"]!.GetValue<string>();
+        (await squatter.PutAsJsonAsync($"/v1/orgs/{evilOrg}/sso", new
+        {
+            issuer = FakeIdp.Issuer, clientId = FakeIdp.ClientId, clientSecret = FakeIdp.Secret, domains = new[] { "acme.test" },
+        })).EnsureSuccessStatusCode();
+
+        // Acme publishes the record and verifies; from now on acme.test is Acme's alone.
+        dns.Records[proof["name"]!.GetValue<string>()] = proof["value"]!.GetValue<string>();
+        var verified = await (await owner.PostAsync($"/v1/orgs/{orgId}/sso/verify", null)).Json();
+        Assert.True(verified["domains"]![0]!["verified"]!.GetValue<bool>());
+        var evilVerify = await (await squatter.PostAsync($"/v1/orgs/{evilOrg}/sso/verify", null)).Json();
+        Assert.False(evilVerify["domains"]![0]!["verified"]!.GetValue<bool>());
+        Assert.Equal("Acme", (await (await h.Browser().GetAsync("/auth/sso/check?email=alice@acme.test")).Json())["organization"]!.GetValue<string>());
 
         // Passwords no longer work for acme.test, and new acme.test accounts must use SSO.
         Assert.Equal(HttpStatusCode.Forbidden, (await h.Browser().PostAsJsonAsync("/auth/login", new { email = "boss@acme.test", password = Password })).StatusCode);
@@ -309,6 +352,31 @@ public sealed class AccountTests(TestHost host) : IClassFixture<TestHost>
 
     private static async Task<string> UserIdAsync(HttpClient browser) =>
         (await (await browser.GetAsync("/auth/me")).Json())["user"]!["id"]!.GetValue<string>();
+
+    [Fact]
+    public async Task Nobody_approves_their_own_change()
+    {
+        var (owner, me) = await SignupAsync(Unique(), "Owner");
+        var orgId = me["organizations"]![0]!["id"]!.GetValue<string>();
+        var pid = (await (await owner.PostAsJsonAsync($"/v1/orgs/{orgId}/projects", new { name = "Four eyes" })).Json())["id"]!.GetValue<string>();
+        (await owner.PostAsJsonAsync($"/v1/projects/{pid}/collections", new { name = "notes", fields = new object[] { new { name = "title", type = "string" } } })).EnsureSuccessStatusCode();
+
+        // A junior colleague whose changes need approval, and who may approve others' changes.
+        var junior = await JoinAsync(owner, orgId, "member");
+        var juniorId = await UserIdAsync(junior);
+        (await owner.PutAsJsonAsync($"/v1/projects/{pid}/people/{juniorId}", new
+        {
+            role = "custom", canApprove = true, grants = new[] { new { collection = "notes", read = true, write = true, requireApproval = true } },
+        })).EnsureSuccessStatusCode();
+
+        var proposed = await junior.PostAsJsonAsync($"/v1/projects/{pid}/collections/notes/records", new { id = "n1", data = new { title = "Mine" }, reason = "Draft" });
+        Assert.Equal(HttpStatusCode.Accepted, proposed.StatusCode);
+        var proposalId = (await proposed.Json())["proposal"]!["id"]!.GetValue<string>();
+        var own = await junior.PostAsJsonAsync($"/v1/projects/{pid}/proposals/{proposalId}/approve", new { });
+        Assert.Equal(HttpStatusCode.Forbidden, own.StatusCode);
+        Assert.Equal("own_proposal", (await own.Json())["error"]!.GetValue<string>());
+        Assert.Equal(HttpStatusCode.OK, (await owner.PostAsJsonAsync($"/v1/projects/{pid}/proposals/{proposalId}/approve", new { })).StatusCode);
+    }
 
     [Fact]
     public async Task Roles_and_grants_decide_what_each_person_can_do()
@@ -385,6 +453,7 @@ public sealed class AccountTests(TestHost host) : IClassFixture<TestHost>
         Assert.Contains("Start your project", await client.GetStringAsync("/"));
         Assert.Contains("auth.js", await client.GetStringAsync("/login"));
         Assert.Contains("auth.js", await client.GetStringAsync("/reset"));
-        Assert.Contains("console.js", await client.GetStringAsync("/app"));
+        Assert.Contains("/studio/main.js", await client.GetStringAsync("/app"));
+        Assert.Contains("export function h(", await client.GetStringAsync("/studio/core.js"));
     }
 }

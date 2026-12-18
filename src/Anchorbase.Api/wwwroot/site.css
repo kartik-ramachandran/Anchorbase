@@ -220,3 +220,10 @@ td.no::before { background: none; border: 2px solid var(--faint); }
   .mini-table > div > :last-child { display: none; }
   th, td { padding: 14px 16px; min-width: 150px; }
 }
+
+/* OAuth consent for MCP clients */
+.select { height: 52px; padding: 0 14px; border-radius: 16px; border: 1px solid var(--border-strong); background: var(--input); color: var(--text); font: inherit; }
+.oauth-choices { display: grid; gap: 10px; }
+.oauth-choice { display: flex; gap: 10px; align-items: flex-start; padding: 12px 14px; border: 1px solid var(--border-strong); border-radius: 14px; cursor: pointer; font-weight: 500; }
+.oauth-choice input { accent-color: var(--accent); margin-top: 3px; }
+.oauth-who { margin-top: 18px; color: var(--muted); font-size: 13.5px; }

@@ -2,6 +2,12 @@
   <Folder Name="/src/">
     <Project Path="src/Anchorbase.Api/Anchorbase.Api.csproj" />
   </Folder>
+  <Folder Name="/sdk/">
+    <Project Path="sdk/dotnet/Anchorbase.Client/Anchorbase.Client.csproj" />
+  </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/cli/Anchorbase.Cli/Anchorbase.Cli.csproj" />
+  </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Anchorbase.Tests/Anchorbase.Tests.csproj" />
   </Folder>

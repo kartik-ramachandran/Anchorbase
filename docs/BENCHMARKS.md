@@ -11,8 +11,8 @@ Measured on 10 December 2026. Both systems serve the same 10 million rows from t
 | | Anchorbase | PostgREST (Supabase's data API) |
 |---|---|---|
 | Version | this repository, 10 December 2026, Release build | PostgREST 16.7 (Docker image `postgrest/postgrest:latest`) |
-| Data | 10.05 million listings in one project (JSONB rows, in the shared `Records_legacy` partition, where projects this big stay), with a typed silver copy of all 10 million | 10.1 million listings in a plain typed table |
-| Indexes | primary key, plus a field index on suburb and bedrooms | primary key, plus an index on suburb and bedrooms |
+| Data | 10.05 million invoices in one project (JSONB rows, in the shared `Records_legacy` partition, where projects this big stay), with a typed silver copy of all 10 million | 10.1 million invoices in a plain typed table |
+| Indexes | primary key, plus a field index on region and lines | primary key, plus an index on region and lines |
 | Per write | validation, the row, a SHA-256 hash-chained audit entry, the silver row | the row |
 | Database connections | the app's pool | 32 |
 
@@ -43,11 +43,11 @@ Into a small project (its own partition, a few thousand rows) a 500-row push tak
 
 | | Time |
 |---|---|
-| Define a gold table over 10 million rows (count, average, min and max by suburb) and build it | 7.9 s, once; after that it follows the audit log |
+| Define a gold table over 10 million rows (count, average, min and max by region) and build it | 7.9 s, once; after that it follows the audit log |
 | Read a gold figure, 32 clients at once | 1,806 req/s · p50 16.3 ms · p99 49.7 ms |
 | Silver SQL: `count(*)` over 10 million rows | 191 ms |
-| Silver SQL: group by suburb, average price, over 10 million rows | 518 to 597 ms |
-| Silver SQL: filter on suburb and bedrooms, top 10 by price | 239 to 327 ms |
+| Silver SQL: group by region, average amount, over 10 million rows | 518 to 597 ms |
+| Silver SQL: filter on region and lines, top 10 by amount | 239 to 327 ms |
 
 PostgREST was not measured on these: it needs a view, a function or its aggregate setting turned on, and Supabase also gives you the SQL itself.
 
@@ -55,6 +55,7 @@ PostgREST was not measured on these: it needs a view, a function or its aggregat
 
 - **One ordered queue per project.** Each project's audit log is a hash chain, so its writes are applied one after another. Concurrent writes are grouped into one transaction and one commit, but each still makes about two round trips (read the row, save it). PostgREST writes over 32 independent connections with no chain to keep. Writes to different projects do run in parallel.
 - **Three writes per row:** the row, its audit entry and its silver copy. Turning silver off (per project, or `Anchorbase:SilverByDefault`) removes the third, which made a 500-row push about 10% faster.
+- **Since this run** (not yet measured against PostgREST again): a group of writes now reads the project's approval rules once rather than once per write, and a row whose id the server makes is not looked up first. On a local PostgreSQL with a small project (Release build, 32 clients) that took single-row writes from about 4 database commands each to about 2.3, at 318 to 413 writes a second. Those figures are from a different machine and table than the ones above, so they are not comparable with them; rerun `tools/bench` for that.
 - **Next:** save a whole group of writes at once (one round trip for the group, not one per write), which we expect to roughly double single-row write throughput (an estimate), and keep typed tables as the store itself (Phase 1), which removes the JSONB layer.
 
 ## How the numbers moved today
@@ -67,7 +68,7 @@ Same machine, Anchorbase only.
 | Push of 500 rows into a small project | about 800 ms | about 105 ms |
 | Push of 100 rows | about 190 ms | about 50 ms |
 
-The biggest single change was the connection address: on Windows, `localhost` resolves to IPv6 first, and Docker Desktop's IPv6 port forwarding holds back every upload larger than one network packet for about 40 ms. Connecting to `127.0.0.1` removes it. A Linux server next to its database never has this problem.
+The biggest single change was the connection customer: on Windows, `localhost` resolves to IPv6 first, and Docker Desktop's IPv6 port forwarding holds back every upload larger than one network packet for about 40 ms. Connecting to `127.0.0.1` removes it. A Linux server next to its database never has this problem.
 
 ## Caveats
 

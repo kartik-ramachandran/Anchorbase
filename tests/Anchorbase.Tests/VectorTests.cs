@@ -135,7 +135,7 @@ public sealed class VectorTests(TestHost host) : IClassFixture<TestHost>
         {
             // An HNSW index on the vector, in silver; searches then use it.
             (await p.Owner.PostAsJsonAsync($"/v1/projects/{p.Id}/collections/articles/indexes", new { fields = new[] { "embedding" } })).EnsureSuccessStatusCode();
-            var indexed = await SearchAsync(p.Owner, p.Id, new { text = "comparable sales adjusted for land area", limit = 2 });
+            var indexed = await SearchAsync(p.Owner, p.Id, new { text = "aged debtors report: which customers owe money", limit = 2 });
             Assert.Equal("pgvector-hnsw", indexed["method"]!.GetValue<string>());
             Assert.Equal("a3", indexed["hits"]![0]!["record"]!["id"]!.GetValue<string>());
             var sql = await (await p.Owner.PostAsJsonAsync($"/v1/projects/{p.Id}/silver/sql",

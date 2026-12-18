@@ -132,12 +132,17 @@ public static class GraphSchema
             foreach (var f in t.Fields)
             {
                 var field = f;
+                // A key held to some fields sees only those; a masked field reads as text ("•••"), whatever its type.
+                var sight = FieldAccess.SightOf(principal, t.Name, f.Name);
+                if (sight is FieldAccess.Sight.Hidden) continue;
                 obj.AddField(new FieldType
                 {
                     Name = f.Name,
-                    Description = Describe(f),
-                    ResolvedType = OutputType(kit, f),
-                    Resolver = new FuncFieldResolver<object?>(c => Read(((RecordDto)c.Source!).Data as JsonObject, field)),
+                    Description = sight is FieldAccess.Sight.Masked ? "Masked for this key." : Describe(f),
+                    ResolvedType = sight is FieldAccess.Sight.Masked ? kit.String : OutputType(kit, f),
+                    Resolver = sight is FieldAccess.Sight.Masked
+                        ? new FuncFieldResolver<object?>(c => (((RecordDto)c.Source!).Data as JsonObject)?[field.Name] is null ? null : FieldAccess.MaskValue)
+                        : new FuncFieldResolver<object?>(c => Read(((RecordDto)c.Source!).Data as JsonObject, field)),
                 });
             }
 
@@ -372,7 +377,20 @@ public static class GraphSchema
         if (!g.Principal.CanRead(table)) return null;
         if (g.Rows.TryGetValue((table, id), out var cached)) return cached;
         var row = await g.Services.GetRequiredService<RecordService>().GetAsync(g.ProjectId, table, id, null, ct);
-        if (row is { Deleted: true } || (row is not null && !Auth.AppRules.CanSee(g.Principal, table, row.Data))) row = null;
+        if (row is not null && g.Principal.App is not null)
+        {
+            var def = await RecordService.FindCollectionAsync(g.Services.GetRequiredService<Data.AnchorDb>(), g.ProjectId, table, ct);
+            if (!Auth.AppRules.CanSee(g.Principal, table, row.Data, row.Id, def is null ? null : Json.Read<List<FieldDef>>(def.FieldsJson))) row = null;
+        }
+
+        if (row is { Deleted: true }) row = null;
+        // A key held to some rows and fields sees a reference the same way it sees the table itself.
+        if (row is not null && FieldAccess.Limited(g.Principal, table))
+        {
+            var db = g.Services.GetRequiredService<Data.AnchorDb>();
+            row = await Endpoints.Api.RowVisibleAsync(db, g.Principal, g.ProjectId, table, row, ct) ? FieldAccess.Shape(g.Principal, row) : null;
+        }
+
         g.Rows[(table, id)] = row;
         return row;
     }
@@ -405,7 +423,7 @@ public static class GraphSchema
         {
             var outcomes = await g.Services.GetRequiredService<RecordService>().SubmitManyAsync(g.Principal, g.ProjectId, changes, c.CancellationToken);
             return new Changes(
-                outcomes.OfType<WriteOutcome.Applied>().Select(a => a.Record).ToList(),
+                outcomes.OfType<WriteOutcome.Applied>().Select(a => FieldAccess.Shape(g.Principal, a.Record)).ToList(),
                 outcomes.OfType<WriteOutcome.Pending>().Select(p => p.Proposal).ToList());
         }
         catch (ApiError e)

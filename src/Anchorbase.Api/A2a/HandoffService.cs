@@ -49,7 +49,7 @@ public static class HandoffStatus
 /// decision, send and answer is written to the audit log.
 /// </summary>
 public sealed partial class HandoffService(
-    AnchorDb db, ProjectWriter writer, IHttpClientFactory httpFactory, IOptions<AnchorOptions> options)
+    AnchorDb db, ProjectWriter writer, IHttpClientFactory httpFactory, IOptions<AnchorOptions> options, Security.SecretBox secrets)
 {
     public const string HttpClientName = "a2a";
 
@@ -92,7 +92,7 @@ public sealed partial class HandoffService(
                 Name = name,
                 Url = endpoint,
                 CardJson = card?.ToJsonString(),
-                AuthHeader = string.IsNullOrWhiteSpace(authHeader) ? null : authHeader.Trim(),
+                AuthHeader = string.IsNullOrWhiteSpace(authHeader) ? null : secrets.Protect(authHeader.Trim()), // Encrypted at rest.
                 RequireApproval = requireApproval,
                 CreatedAt = Clock.Now(),
             };
@@ -221,6 +221,8 @@ public sealed partial class HandoffService(
         await writer.WriteAsync(projectId, async scope =>
         {
             var h = await LoadPendingAsync(scope, handoffId, ct);
+            if (h.RequestedBy == owner.KeyId)
+                throw new ApiError(403, "own_proposal", "You asked for this handoff, so someone else must approve it.");
             h.DecidedBy = owner.Name;
             scope.Audit(owner.Actor, "handoff.approved", $"agent:{h.RemoteAgentName}", h.Id,
                 detail: $"requested by {h.RequestedByName}" + (note is null ? "" : $": {note}"));
@@ -354,7 +356,7 @@ public sealed partial class HandoffService(
                 ["params"] = @params,
             }),
         };
-        if (agent.AuthHeader is not null) req.Headers.TryAddWithoutValidation("Authorization", agent.AuthHeader);
+        if (agent.AuthHeader is not null) req.Headers.TryAddWithoutValidation("Authorization", secrets.Unprotect(agent.AuthHeader));
 
         using var res = await Client().SendAsync(req, ct);
         if (!res.IsSuccessStatusCode) throw new RemoteError($"{agent.Name} answered HTTP {(int)res.StatusCode}.");

@@ -40,7 +40,7 @@ public sealed record RecordPage(IReadOnlyList<RecordDto> Rows, long? Total, bool
 /// filters stay fast at any size. On SQLite (local development and tests) it is evaluated in memory.
 /// Besides a table's own fields, every row has id, _seq, _version, _updated_at and _updated_by.
 /// </summary>
-public sealed partial class QueryService(AnchorDb db)
+public sealed partial class QueryService(AnchorDb db, ReadLog? reads = null)
 {
     public const string Id = "id", SeqField = "_seq", VersionField = "_version", UpdatedAtField = "_updated_at", UpdatedByField = "_updated_by";
     public static readonly string[] SystemFields = [Id, SeqField, VersionField, UpdatedAtField, UpdatedByField];
@@ -55,16 +55,30 @@ public sealed partial class QueryService(AnchorDb db)
         var def = await RecordService.FindCollectionAsync(db, projectId, q.Collection, ct)
                   ?? throw new ApiError(404, "not_found", $"No table '{q.Collection}'.");
         var fields = Json.Read<List<FieldDef>>(def.FieldsJson).ToDictionary(f => f.Name, StringComparer.Ordinal);
+        if (FieldAccess.HiddenFieldUsed(principal, q.Collection, q.Where, q.Order) is { } hidden)
+            throw new ApiError(403, "forbidden", $"This key may not filter or sort on '{hidden}' in '{q.Collection}'.");
         var narrowed = Auth.AppRules.Narrow(principal, q.Collection, q.Where);
+        // A key limited to some rows by its grant sees only those.
+        if (FieldAccess.RowFilter(principal, q.Collection) is { } rows) narrowed = narrowed is null ? rows : new Filter.And([narrowed, rows]);
         var where = narrowed is null ? null : Normalize(narrowed, fields);
         var order = (q.Order ?? []).Select(s => { KindOf(s.Field, fields); return s; }).ToList();
         if (order.Any(s => KindOf(s.Field, fields) == Kind.Json)) throw new ApiError(422, "invalid", "JSON fields cannot be sorted on.");
         var limit = Math.Clamp(q.Limit, 1, 1000);
         var offset = Math.Max(0, q.Offset);
 
-        return db.Database.IsNpgsql()
+        var page = db.Database.IsNpgsql()
             ? await SqlAsync(projectId, q.Collection, fields, where, order, offset, limit, q.Count, ct)
             : await MemoryAsync(projectId, q.Collection, fields, where, order, offset, limit, q.Count, ct);
+        reads?.Record(principal, projectId, q.Collection, "query", page.Rows.Select(r => r.Id));
+        return FieldAccess.Limited(principal, q.Collection) ? page with { Rows = page.Rows.Select(r => FieldAccess.Shape(principal, r)).ToList() } : page;
+    }
+
+    /// <summary>Whether one row (by id and data) matches a filter: for row limits on writes and single reads.</summary>
+    public static bool Test(Filter filter, string id, JsonObject data, IReadOnlyList<FieldDef> fields)
+    {
+        var byName = fields.ToDictionary(f => f.Name, StringComparer.Ordinal);
+        var normalized = Normalize(filter, byName);
+        return Matches(normalized, new RecordRow { Id = id, DataJson = data.ToJsonString() }, data, byName);
     }
 
     // ---------------------------------------------------------------- Checking and typing a filter

@@ -11,14 +11,14 @@ namespace Anchorbase.Api.Endpoints;
 
 public static class Api
 {
-    public sealed record CreateProjectBody(string Name);
+    public sealed record CreateProjectBody(string Name, string? Server = null);
     public sealed record CreateKeyBody(string Name, string Kind, string? Role, List<Grant>? Grants);
     public sealed record CreateCollectionBody(string Name, string? Description, List<FieldDef> Fields);
     public sealed record CreateRecordBody(string? Id, JsonObject? Data, string? Reason);
     public sealed record UpdateRecordBody(JsonObject? Data, long? BaseVersion, string? Reason);
-    public sealed record DecideBody(string? Note);
+    public sealed record DecideBody(string? Note, System.Text.Json.Nodes.JsonObject? Data = null);
     public sealed record PushBody(List<SyncService.PushChange> Changes);
-    public sealed record IndexBody(List<string>? Fields);
+    public sealed record IndexBody(List<string>? Fields, bool? Unique = null);
 
     public static void MapAnchorbaseApi(this WebApplication app)
     {
@@ -59,7 +59,7 @@ public static class Api
         app.MapPost("/v1/projects", async (CreateProjectBody body, HttpContext http, AdminService admin, CancellationToken ct) =>
         {
             var principal = http.GetPrincipal() ?? throw new ApiError(401, "unauthorized", "Send the platform admin key.");
-            var (project, owner) = await admin.CreateProjectAsync(principal, body.Name, ct);
+            var (project, owner) = await admin.CreateProjectAsync(principal, body.Name, ct, body.Server);
             return Results.Json(new { project, ownerKey = owner }, statusCode: 201);
         });
 
@@ -152,7 +152,7 @@ public static class Api
         p.MapPost("/collections/{collection}/indexes", async (string projectId, string collection, IndexBody body, HttpContext http, AnchorDb db, IOptions<AnchorOptions> opt, AdminService admin, CancellationToken ct) =>
         {
             var a = await Access.ForProjectAsync(http, db, opt.Value, projectId, ownerOnly: true);
-            return Results.Json(await admin.CreateIndexAsync(a.Principal, projectId, collection, body.Fields, ct), statusCode: 201);
+            return Results.Json(await admin.CreateIndexAsync(a.Principal, projectId, collection, body.Fields, ct, body.Unique ?? false), statusCode: 201);
         });
 
         p.MapDelete("/collections/{collection}/indexes/{name}", async (string projectId, string collection, string name, HttpContext http, AnchorDb db, IOptions<AnchorOptions> opt, AdminService admin, CancellationToken ct) =>
@@ -173,10 +173,35 @@ public static class Api
             // PostgREST-style filters, order, paging and select (what Supabase clients send). Without an order, the
             // newest rows come back, oldest first, as before.
             var q = RestQuery.Parse(http.Request.Query);
-            var order = q.Ordered ? q.Order : [new Sort(QueryService.SeqField, Descending: true)];
+            IReadOnlyList<Sort> order = q.Ordered ? q.Order : [new Sort(QueryService.SeqField, Descending: true)];
+            var where = q.Where;
+            var ordered = q.Ordered;
+
+            // Keyset paging: an explicit order pages by cursor (Next-Cursor), and ?after= continues from one.
+            if (http.Request.Query["after"].ToString() is { Length: > 0 } after)
+            {
+                var (cursorOrder, afterFilter) = Keyset.Decode(after);
+                if (q.Ordered && !Keyset.SameOrder(Keyset.WithId(q.Order), cursorOrder))
+                    throw new ApiError(422, "invalid_cursor", "That cursor was made for another order; send the same order, or none.");
+                if (q.Offset != 0) throw new ApiError(422, "invalid", "Use after or offset, not both.");
+                order = cursorOrder;
+                where = where is null ? afterFilter : new Filter.And([where, afterFilter]);
+                ordered = true;
+            }
+            else if (ordered)
+            {
+                order = Keyset.WithId(order);
+            }
+
             var wantsCount = http.Request.Headers["Prefer"].ToString().Contains("count=exact", StringComparison.OrdinalIgnoreCase);
-            var page = await query.RunAsync(a.Principal, projectId, new RecordQuery(collection, q.Where, order, q.Offset, q.Limit, wantsCount), ct);
-            var rows = q.Ordered ? page.Rows : page.Rows.Reverse().ToList();
+            var page = await query.RunAsync(a.Principal, projectId, new RecordQuery(collection, where, order, q.Offset, q.Limit, wantsCount), ct);
+            var rows = ordered ? page.Rows : page.Rows.Reverse().ToList();
+            if (ordered && page.HasMore && rows.Count > 0)
+            {
+                var next = Keyset.Encode(order, rows[^1]);
+                http.Response.Headers["Next-Cursor"] = next;
+                http.Response.Headers.Link = $"<{http.Request.Path}?{QueryWithAfter(http.Request.Query, next)}>; rel=\"next\"";
+            }
 
             if (page.Total is { } total)
                 http.Response.Headers["Content-Range"] = rows.Count == 0 ? $"*/{total}" : $"{q.Offset}-{q.Offset + rows.Count - 1}/{total}";
@@ -189,6 +214,10 @@ public static class Api
                 }).ToList();
             }
 
+            // Related rows in the same answer: ?embed=customer_id (the row it points at), ?embed=invoices.customer_id (rows pointing here).
+            if (http.Request.Query["embed"].ToString() is { Length: > 0 } embed)
+                return Results.Ok(await Embedding.AddAsync(a.Principal, projectId, collection, rows, embed, db, query, ct));
+
             return Results.Ok(rows);
         });
 
@@ -196,24 +225,27 @@ public static class Api
         {
             var a = await Access.ForProjectAsync(http, db, opt.Value, projectId);
             var outcome = await records.SubmitAsync(a.Principal, projectId,
-                new ChangeRequest(collection, "create", body.Id, body.Data, null, body.Reason), ct);
+                new ChangeRequest(collection, "create", body.Id, body.Data, null, body.Reason, DryRun: DryRun(http)), ct);
             return ToHttp(outcome);
         });
 
-        r.MapGet("/{id}", async (string projectId, string collection, string id, long? asOf, HttpContext http, AnchorDb db, IOptions<AnchorOptions> opt, RecordService records, CancellationToken ct) =>
+        r.MapGet("/{id}", async (string projectId, string collection, string id, long? asOf, HttpContext http, AnchorDb db, IOptions<AnchorOptions> opt, RecordService records, ReadLog reads, CancellationToken ct) =>
         {
             var a = await Access.ForProjectAsync(http, db, opt.Value, projectId);
             RequireRead(a.Principal, collection);
             var record = await records.GetAsync(projectId, collection, id, asOf, ct);
-            return record is null || !Auth.AppRules.CanSee(a.Principal, collection, record.Data)
-                ? Error(404, "not_found", $"No record '{id}' in '{collection}'.") : Results.Ok(record);
+            var defFields = a.Principal.App is not null && await RecordService.FindCollectionAsync(db, projectId, collection, ct) is { } tdef ? Json.Read<List<FieldDef>>(tdef.FieldsJson) : null;
+            if (record is null || !Auth.AppRules.CanSee(a.Principal, collection, record.Data, id, defFields) || !await RowVisibleAsync(db, a.Principal, projectId, collection, record, ct))
+                return Error(404, "not_found", $"No record '{id}' in '{collection}'.");
+            reads.Record(a.Principal, projectId, collection, "read", [id]);
+            return Results.Ok(FieldAccess.Shape(a.Principal, record));
         });
 
         r.MapPatch("/{id}", async (string projectId, string collection, string id, UpdateRecordBody body, HttpContext http, AnchorDb db, IOptions<AnchorOptions> opt, RecordService records, CancellationToken ct) =>
         {
             var a = await Access.ForProjectAsync(http, db, opt.Value, projectId);
             var outcome = await records.SubmitAsync(a.Principal, projectId,
-                new ChangeRequest(collection, "update", id, body.Data, body.BaseVersion, body.Reason), ct);
+                new ChangeRequest(collection, "update", id, body.Data, body.BaseVersion, body.Reason, DryRun: DryRun(http)), ct);
             return ToHttp(outcome);
         });
 
@@ -221,15 +253,19 @@ public static class Api
         {
             var a = await Access.ForProjectAsync(http, db, opt.Value, projectId);
             var outcome = await records.SubmitAsync(a.Principal, projectId,
-                new ChangeRequest(collection, "delete", id, null, baseVersion, reason), ct);
+                new ChangeRequest(collection, "delete", id, null, baseVersion, reason, DryRun: DryRun(http)), ct);
             return ToHttp(outcome);
         });
 
-        r.MapGet("/{id}/history", async (string projectId, string collection, string id, HttpContext http, AnchorDb db, IOptions<AnchorOptions> opt, RecordService records, CancellationToken ct) =>
+        r.MapGet("/{id}/history", async (string projectId, string collection, string id, HttpContext http, AnchorDb db, IOptions<AnchorOptions> opt, RecordService records, ReadLog reads, CancellationToken ct) =>
         {
             var a = await Access.ForProjectAsync(http, db, opt.Value, projectId);
             RequireRead(a.Principal, collection);
-            return Results.Ok(await records.HistoryAsync(projectId, collection, id, ct));
+            if (FieldAccess.RowFilter(a.Principal, collection) is not null
+                && (await records.GetAsync(projectId, collection, id, null, ct) is not { } now || !await RowVisibleAsync(db, a.Principal, projectId, collection, now, ct)))
+                return Error(404, "not_found", $"No record '{id}' in '{collection}'.");
+            reads.Record(a.Principal, projectId, collection, "history", [id]);
+            return Results.Ok((await records.HistoryAsync(projectId, collection, id, ct)).Select(e => FieldAccess.Shape(a.Principal, e)));
         });
 
         // ---- Proposals (the approval gate) ----
@@ -244,7 +280,9 @@ public static class Api
         p.MapPost("/proposals/{proposalId}/approve", async (string projectId, string proposalId, DecideBody? body, HttpContext http, AnchorDb db, IOptions<AnchorOptions> opt, ProposalService proposals, CancellationToken ct) =>
         {
             var a = await Access.ForProjectAsync(http, db, opt.Value, projectId);
-            var decision = await proposals.ApproveAsync(a.Principal, projectId, proposalId, body?.Note, ct);
+            var decision = await proposals.ApproveAsync(a.Principal, projectId, proposalId, body?.Note, ct, body?.Data);
+            if (decision.Proposal.Status == ProposalStatus.Pending) // Approved once; it needs someone else too.
+                return Results.Json(new { status = "needs_more_approvals", proposal = decision.Proposal }, statusCode: 202);
             return decision.Outcome is WriteOutcome.Applied applied
                 ? Results.Ok(new { proposal = decision.Proposal, record = applied.Record })
                 : decision.Proposal.Status == ProposalStatus.Applied // Messages published to a topic: no row.
@@ -262,13 +300,13 @@ public static class Api
         // ---- Audit ----
         p.MapGet("/audit", async (string projectId, long? after, int? limit, HttpContext http, AnchorDb db, IOptions<AnchorOptions> opt, CancellationToken ct) =>
         {
-            RequireAudit(await Access.ForProjectAsync(http, db, opt.Value, projectId));
+            var reader = RequireAudit(await Access.ForProjectAsync(http, db, opt.Value, projectId));
             var from = after ?? 0;
             var take = Math.Clamp(limit ?? 200, 1, 1000);
             var entries = await db.AuditEntries.AsNoTracking()
                 .Where(e => e.ProjectId == projectId && e.Seq > from)
                 .OrderBy(e => e.Seq).Take(take).ToListAsync(ct);
-            return Results.Ok(entries.Select(AuditDto.From));
+            return Results.Ok(entries.Select(e => FieldAccess.Shape(reader.Principal, AuditDto.From(e))));
         });
 
         // The log against itself, then every row against the log.
@@ -294,11 +332,31 @@ public static class Api
         });
     }
 
-    private static void RequireAudit(ProjectAccess a)
+    private static ProjectAccess RequireAudit(ProjectAccess a)
     {
         if (!a.Principal.CanReadAudit)
             throw new ApiError(403, "forbidden", "The audit log holds every change to every table, so it needs access to all of them.");
+        return a;
     }
+
+    /// <summary>Whether a key limited to some rows (by its grant) may see this one.</summary>
+    internal static async Task<bool> RowVisibleAsync(AnchorDb db, Principal p, string projectId, string collection, RecordDto record, CancellationToken ct)
+    {
+        if (FieldAccess.RowFilter(p, collection) is null) return true;
+        var def = await RecordService.FindCollectionAsync(db, projectId, collection, ct);
+        return def is not null && FieldAccess.RowAllowed(p, collection, record.Id, record.Data, Json.Read<List<FieldDef>>(def.FieldsJson));
+    }
+
+    /// <summary>The request's query with after set to the next cursor (and offset dropped), for the Link header.</summary>
+    private static string QueryWithAfter(IQueryCollection query, string next) =>
+        string.Join('&', query.Where(kv => kv.Key is not ("after" or "offset"))
+            .SelectMany(kv => kv.Value.Select(v => $"{Uri.EscapeDataString(kv.Key)}={Uri.EscapeDataString(v ?? "")}"))
+            .Append($"after={next}"));
+
+    /// <summary>A dry run: ?dryRun=true, or "Prefer: dry-run". Says what would happen; saves nothing.</summary>
+    private static bool DryRun(HttpContext http) =>
+        string.Equals(http.Request.Query["dryRun"], "true", StringComparison.OrdinalIgnoreCase)
+        || http.Request.Headers["Prefer"].ToString().Contains("dry-run", StringComparison.OrdinalIgnoreCase);
 
     private static void RequireRead(Principal principal, string collection)
     {
@@ -317,6 +375,7 @@ public static class Api
         WriteOutcome.Invalid i => Results.Json(new { error = "invalid", errors = i.Errors }, statusCode: 422),
         WriteOutcome.Forbidden f => Error(403, "forbidden", f.Message),
         WriteOutcome.NotFound n => Error(404, "not_found", n.Message),
+        WriteOutcome.Preview v => Results.Json(new { status = outcome.Status, wouldBe = v.WouldBe, policy = v.Policy, requiredApprovals = v.RequiredApprovals, message = v.Message, current = v.Current, after = v.After }),
         _ => Error(500, "error", "Unexpected outcome."),
     };
 }

@@ -17,7 +17,9 @@ public static class AccountApi
     public sealed record TokenBody(string? Token);
     public sealed record PasswordBody(string? Current, string? Next);
     public sealed record NameBody(string? Name);
-    public sealed record NewProjectBody(string? Name, string? Region);
+    public sealed record CodeBody(string? Code);
+    public sealed record MfaLoginBody(string? Ticket, string? Code, string? Invite);
+    public sealed record NewProjectBody(string? Name, string? Region, string? Server = null);
     public sealed record InviteBody(string? Email, string? Role);
     public sealed record RoleBody(string? Role);
     public sealed record AccessBody(string? Role, List<Security.Grant>? Grants, bool? CanApprove);
@@ -72,6 +74,8 @@ public static class AccountApi
         auth.MapPost("/login", async (LoginBody b, HttpContext http, AccountService accounts, CancellationToken ct) =>
         {
             var user = await accounts.CheckPasswordAsync(b.Email, b.Password, ct);
+            // A second factor: no session yet, only a ticket to finish with the authenticator's code.
+            if (user.MfaEnabled) return Results.Ok(new { mfaRequired = true, ticket = await accounts.MfaChallengeAsync(user, ct) });
             var token = await accounts.StartSessionAsync(user, "password", http.Request.Headers.UserAgent, ct);
             SetSessionCookie(http, token);
             if (!string.IsNullOrWhiteSpace(b.Invite))
@@ -82,6 +86,25 @@ public static class AccountApi
 
             return Results.Ok(await MeAsync(accounts, user, ct));
         });
+
+        auth.MapPost("/mfa/login", async (MfaLoginBody b, HttpContext http, AccountService accounts, CancellationToken ct) =>
+        {
+            var user = await accounts.MfaCompleteAsync(b.Ticket, b.Code, ct);
+            var token = await accounts.StartSessionAsync(user, "password+totp", http.Request.Headers.UserAgent, ct);
+            SetSessionCookie(http, token);
+            if (!string.IsNullOrWhiteSpace(b.Invite))
+                await accounts.AcceptInviteAsync((await accounts.ResolveSessionAsync(token, ct))!, b.Invite, ct);
+            return Results.Ok(await MeAsync(accounts, user, ct));
+        });
+
+        auth.MapPost("/mfa/setup", async (HttpContext http, AccountService accounts, CancellationToken ct) =>
+            Results.Ok(await accounts.MfaSetupAsync(RequireUser(http), ct)));
+
+        auth.MapPost("/mfa/enable", async (CodeBody b, HttpContext http, AccountService accounts, CancellationToken ct) =>
+            Results.Ok(await accounts.MfaEnableAsync(RequireUser(http), b.Code, ct)));
+
+        auth.MapPost("/mfa/disable", async (CodeBody b, HttpContext http, AccountService accounts, CancellationToken ct) =>
+            Results.Ok(await accounts.MfaDisableAsync(RequireUser(http), b.Code, ct)));
 
         auth.MapPost("/logout", async (HttpContext http, AccountService accounts, CancellationToken ct) =>
         {
@@ -106,6 +129,8 @@ public static class AccountApi
         auth.MapPost("/reset", async (ResetBody b, HttpContext http, AccountService accounts, CancellationToken ct) =>
         {
             var user = await accounts.ResetPasswordAsync(b.Token, b.Password, ct);
+            // A reset link proves the inbox, not the authenticator: someone with a second factor still needs it.
+            if (user.MfaEnabled) return Results.Ok(new { mfaRequired = true, ticket = await accounts.MfaChallengeAsync(user, ct) });
             SetSessionCookie(http, await accounts.StartSessionAsync(user, "password", http.Request.Headers.UserAgent, ct));
             return Results.Ok(await MeAsync(accounts, user, ct));
         });
@@ -198,7 +223,7 @@ public static class AccountApi
             Results.Ok(await accounts.ProjectsAsync(RequireUser(http), orgId, ct)));
 
         orgs.MapPost("/{orgId}/projects", async (string orgId, NewProjectBody b, HttpContext http, AccountService accounts, CancellationToken ct) =>
-            Results.Json(await accounts.CreateProjectAsync(RequireUser(http), orgId, b.Name, b.Region, ct), statusCode: 201));
+            Results.Json(await accounts.CreateProjectAsync(RequireUser(http), orgId, b.Name, b.Region, ct, b.Server), statusCode: 201));
 
         // ---------------------------------------------------------------- Who can do what in a project
         app.MapGet("/v1/projects/{projectId}/people", async (string projectId, HttpContext http, AnchorDb db, IOptions<AnchorOptions> opt, AccountService accounts, CancellationToken ct) =>
@@ -224,6 +249,14 @@ public static class AccountApi
                 clientId = org.SsoClientId,
                 hasSecret = !string.IsNullOrEmpty(org.SsoClientSecretProtected),
                 domains = OrgDto.Domains(org.SsoDomains),
+                verifiedDomains = OrgDto.Verified(org),
+                // What to add to DNS, per domain, to prove the organisation controls it.
+                verification = OrgDto.Domains(org.SsoDomains).Select(d => new
+                {
+                    domain = d, type = "TXT", name = DomainProof.RecordName(d),
+                    value = org.SsoDomainToken is null ? null : DomainProof.RecordValue(org.SsoDomainToken),
+                    verified = OrgDto.Verified(org).Contains(d),
+                }),
                 enforced = org.SsoEnforced,
                 defaultRole = org.SsoDefaultRole,
                 redirectUri = sso.CallbackUrl(http),
@@ -241,6 +274,9 @@ public static class AccountApi
             var secret = string.IsNullOrWhiteSpace(b.ClientSecret) ? null : sso.ProtectSecret(b.ClientSecret.Trim());
             return Results.Ok(await accounts.SetSsoAsync(who, orgId, b.Issuer, b.ClientId, secret, b.Domains, b.Enforced ?? false, b.DefaultRole, ct));
         });
+
+        orgs.MapPost("/{orgId}/sso/verify", async (string orgId, HttpContext http, AccountService accounts, DomainTxtLookup dns, CancellationToken ct) =>
+            Results.Ok(await accounts.VerifySsoDomainsAsync(RequireUser(http), orgId, dns, ct)));
 
         orgs.MapDelete("/{orgId}/sso", async (string orgId, HttpContext http, AccountService accounts, CancellationToken ct) =>
             Results.Ok(await accounts.ClearSsoAsync(RequireUser(http), orgId, ct)));

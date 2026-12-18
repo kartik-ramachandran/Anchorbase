@@ -11,7 +11,7 @@ namespace Anchorbase.Api.Services;
 /// one was based on. A change made against a stale version comes back as a conflict holding the
 /// server's copy, and the client decides how to merge: the server never silently overwrites.
 /// </summary>
-public sealed class SyncService(AnchorDb db, RecordService records)
+public sealed class SyncService(AnchorDb db, RecordService records, ReadLog? reads = null)
 {
     public sealed record PullResult(IReadOnlyList<RecordDto> Changes, long Cursor, bool HasMore);
 
@@ -49,16 +49,30 @@ public sealed class SyncService(AnchorDb db, RecordService records)
 
         // App users only hear about their own rows where the rules say so. A deleted row has no data left: whose it was
         // is in the audit entry that deleted it.
-        if (principal.App is { } app && rows.Any(r => app.OwnFilter(r.Collection) is not null))
+        if (principal.App is { } app && rows.Any(r => Auth.AppRules.HasRowRule(app, r.Collection)))
         {
-            var deletedSeqs = rows.Where(r => r.Deleted && app.OwnFilter(r.Collection) is not null).Select(r => r.Seq).ToList();
+            var deletedSeqs = rows.Where(r => r.Deleted && Auth.AppRules.HasRowRule(app, r.Collection)).Select(r => r.Seq).ToList();
             var before = deletedSeqs.Count == 0 ? new Dictionary<long, string?>()
                 : await db.AuditEntries.AsNoTracking().Where(e => e.ProjectId == projectId && deletedSeqs.Contains(e.Seq)).ToDictionaryAsync(e => e.Seq, e => e.BeforeJson, ct);
-            rows = rows.Where(r => app.OwnFilter(r.Collection) is null
-                || Auth.AppRules.CanSee(principal, r.Collection, System.Text.Json.Nodes.JsonNode.Parse((r.Deleted ? before.GetValueOrDefault(r.Seq) : r.DataJson) ?? "null"))).ToList();
+            var fieldsOf = new Dictionary<string, IReadOnlyList<Domain.FieldDef>>();
+            foreach (var name in rows.Select(r => r.Collection).Distinct())
+                fieldsOf[name] = await RecordService.FindCollectionAsync(db, projectId, name, ct) is { } d ? Infrastructure.Json.Read<List<Domain.FieldDef>>(d.FieldsJson) : [];
+            rows = rows.Where(r => !Auth.AppRules.HasRowRule(app, r.Collection)
+                || Auth.AppRules.CanSee(principal, r.Collection, System.Text.Json.Nodes.JsonNode.Parse((r.Deleted ? before.GetValueOrDefault(r.Seq) : r.DataJson) ?? "null"), r.Id, fieldsOf[r.Collection])).ToList();
         }
 
-        return new PullResult(rows.Select(RecordDto.From).ToList(), cursor, hasMore);
+        // A key limited by its grant to some rows and fields hears only about those, and sees only those fields.
+        var limited = rows.Select(r => r.Collection).Distinct().Where(c => Security.FieldAccess.Limited(principal, c)).ToList();
+        if (limited.Count > 0)
+        {
+            var defs = await db.Collections.AsNoTracking().Where(c => c.ProjectId == projectId && limited.Contains(c.Name))
+                .ToDictionaryAsync(c => c.Name, c => Infrastructure.Json.Read<List<Domain.FieldDef>>(c.FieldsJson), ct);
+            rows = rows.Where(r => r.Deleted || !defs.TryGetValue(r.Collection, out var f)
+                || Security.FieldAccess.RowAllowed(principal, r.Collection, r.Id, System.Text.Json.Nodes.JsonNode.Parse(r.DataJson ?? "null"), f)).ToList();
+        }
+
+        foreach (var g in rows.GroupBy(r => r.Collection)) reads?.Record(principal, projectId, g.Key, "pull", g.Select(r => r.Id));
+        return new PullResult(rows.Select(r => Security.FieldAccess.Shape(principal, RecordDto.From(r))).ToList(), cursor, hasMore);
     }
 
     public async Task<IReadOnlyList<PushResult>> PushAsync(

@@ -16,17 +16,17 @@ $made = Call '/v1/projects' $AdminKey @{ name = 'Benchmark' }
 $id = $made.project.id
 $key = $made.ownerKey.secret
 Call "/v1/projects/$id/collections" $key @{
-    name   = 'listings'
+    name   = 'invoices'
     fields = @(
-        @{ name = 'address'; type = 'string'; required = $true }
-        @{ name = 'suburb'; type = 'string'; required = $true }
-        @{ name = 'price'; type = 'integer' }
-        @{ name = 'bedrooms'; type = 'integer' }
-        @{ name = 'status'; type = 'string'; values = @('active', 'sold', 'withdrawn') }
-        @{ name = 'listed_on'; type = 'date' }
+        @{ name = 'customer'; type = 'string'; required = $true }
+        @{ name = 'region'; type = 'string'; required = $true }
+        @{ name = 'amount'; type = 'integer' }
+        @{ name = 'lines'; type = 'integer' }
+        @{ name = 'status'; type = 'string'; values = @('open', 'paid', 'void') }
+        @{ name = 'issued_on'; type = 'date' }
     )
 } | Out-Null
-Call "/v1/projects/$id/collections/listings/indexes" $key @{ fields = @('suburb', 'bedrooms') } | Out-Null
+Call "/v1/projects/$id/collections/invoices/indexes" $key @{ fields = @('region', 'lines') } | Out-Null
 
 New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
 @{ projectId = $id; ownerKey = $key } | ConvertTo-Json | Set-Content $Out

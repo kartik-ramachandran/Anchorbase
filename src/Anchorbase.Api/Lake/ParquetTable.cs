@@ -6,7 +6,8 @@ namespace Anchorbase.Api.Lake;
 /// <summary>The column types lake files use: enough for any Anchorbase table, and readable by DuckDB, Spark and Fabric.</summary>
 public enum LakeType { String, Long, Double, Bool, Timestamp }
 
-public sealed record LakeColumn(string Name, LakeType Type);
+/// <summary>A column. An optional one may be missing from older files: it reads as nulls.</summary>
+public sealed record LakeColumn(string Name, LakeType Type, bool Optional = false);
 
 /// <summary>Writes and reads simple Parquet files: one row group, nullable columns.</summary>
 public static class ParquetTable
@@ -97,7 +98,9 @@ public static class ParquetTable
             total += n;
             foreach (var c in wanted)
             {
-                var field = dataFields.FirstOrDefault(f => f.Name == c.Name) ?? throw new InvalidDataException($"The file has no column '{c.Name}'.");
+                var field = dataFields.FirstOrDefault(f => f.Name == c.Name);
+                if (field is null && c.Optional) { result[c.Name].AddRange(new object?[n]); continue; }
+                if (field is null) throw new InvalidDataException($"The file has no column '{c.Name}'.");
                 switch (c.Type)
                 {
                     case LakeType.Long:
