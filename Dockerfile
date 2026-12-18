@@ -6,7 +6,7 @@ RUN dotnet restore src/Anchorbase.Api
 COPY src/Anchorbase.Api src/Anchorbase.Api
 RUN dotnet publish src/Anchorbase.Api -c Release -o /app --no-restore -p:UseAppHost=false
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0
+FROM mcr.microsoft.com/dotnet/aspnet:11.0
 WORKDIR /app
 COPY --from=build /app .
 # Files, and emails when there is no SMTP server, are kept here.
