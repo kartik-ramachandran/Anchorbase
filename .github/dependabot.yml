@@ -1,0 +1,38 @@
+# Weekly update pull requests. Minor and patch updates for each ecosystem come grouped in one pull request; major
+# updates come one at a time, since they are the ones that break things.
+version: 2
+updates:
+  - package-ecosystem: nuget
+    directories:
+      - /src/Anchorbase.Api
+      - /tests/Anchorbase.Tests
+      - /tools/bench/Bench
+      - /tools/bench/StreamBench
+    schedule:
+      interval: weekly
+    groups:
+      nuget-minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /tools/vscode
+    schedule:
+      interval: weekly
+    groups:
+      npm-minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: docker
+    directories:
+      - /
+      - /scripts/demo
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

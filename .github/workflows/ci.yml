@@ -1,0 +1,210 @@
+# Builds and tests every push and pull request: the tests on SQLite and on PostgreSQL, a syntax check of the
+# studio's JavaScript, the studio in a headless browser, and a Docker build. The release workflow runs this first, too.
+name: CI
+
+on:
+  push:
+    branches: ["**"] # Tags are left to release.yml, which calls this workflow itself.
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  DOTNET_NOLOGO: "true"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+  NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
+
+jobs:
+  sqlite:
+    name: Build and test (SQLite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Restore
+        run: dotnet restore Anchorbase.slnx
+
+      - name: Build
+        run: dotnet build Anchorbase.slnx --configuration Release --no-restore
+
+      - name: Test
+        run: >
+          dotnet test Anchorbase.slnx --configuration Release --no-build
+          --logger "trx;LogFileName=sqlite.trx" --results-directory TestResults
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-sqlite
+          path: TestResults/**/*.trx
+          if-no-files-found: warn
+
+  postgres:
+    name: Test (PostgreSQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: anchorbase
+          POSTGRES_PASSWORD: anchorbase-dev
+          POSTGRES_DB: anchorbase
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U anchorbase"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      # No Database=: each test host creates a database of its own. The user is the server's superuser, so it has
+      # CREATEDB and CREATEROLE.
+      ANCHORBASE_TEST_PG: Host=localhost;Port=5432;Username=anchorbase;Password=anchorbase-dev
+    steps:
+      - uses: actions/checkout@v4
+
+      # Every project, and every test host, gets a database with its own connection pool. The default of 100
+      # connections is too few; docker-compose.yml uses 400. Service containers take no command line, so set it
+      # and restart.
+      - name: Raise PostgreSQL max_connections
+        run: |
+          docker exec ${{ job.services.postgres.id }} psql -U anchorbase -d anchorbase -c "ALTER SYSTEM SET max_connections = 400"
+          docker restart ${{ job.services.postgres.id }}
+          for i in $(seq 1 60); do
+            if docker exec ${{ job.services.postgres.id }} pg_isready -h 127.0.0.1 -U anchorbase; then break; fi
+            sleep 1
+          done
+          docker exec ${{ job.services.postgres.id }} psql -U anchorbase -d anchorbase -tAc "SHOW max_connections"
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Restore
+        run: dotnet restore Anchorbase.slnx
+
+      - name: Build
+        run: dotnet build Anchorbase.slnx --configuration Release --no-restore
+
+      - name: Test
+        run: >
+          dotnet test Anchorbase.slnx --configuration Release --no-build
+          --logger "trx;LogFileName=postgres.trx" --results-directory TestResults
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-postgres
+          path: TestResults/**/*.trx
+          if-no-files-found: warn
+
+  studio-js:
+    name: Check studio JavaScript
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: node --check each file
+        run: |
+          status=0
+          for f in src/Anchorbase.Api/wwwroot/*.js src/Anchorbase.Api/wwwroot/studio/*.js; do
+            echo "$f"
+            node --check "$f" || status=1
+          done
+          exit $status
+
+  studio-browser:
+    name: Studio in a browser
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build the server
+        run: dotnet build src/Anchorbase.Api --configuration Release
+
+      - name: Start a throwaway server (SQLite)
+        run: |
+          echo "ANCHORBASE_ADMIN_KEY=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+          echo "ANCHORBASE_URL=http://127.0.0.1:5390" >> "$GITHUB_ENV"
+      - run: |
+          mkdir -p "$RUNNER_TEMP/ab"
+          ASPNETCORE_ENVIRONMENT=Development ASPNETCORE_URLS=$ANCHORBASE_URL \
+          ConnectionStrings__Anchorbase="Data Source=$RUNNER_TEMP/ab/anchor.db" \
+          Anchorbase__AdminKey=$ANCHORBASE_ADMIN_KEY Anchorbase__StorageRoot="$RUNNER_TEMP/ab/files" \
+          Anchorbase__Embeddings__Provider=none Anchorbase__AuthRequestsPerMinute=10000 \
+          nohup dotnet src/Anchorbase.Api/bin/Release/net10.0/Anchorbase.Api.dll --contentRoot src/Anchorbase.Api > "$RUNNER_TEMP/ab/server.log" 2>&1 &
+          for i in $(seq 1 60); do curl -fs "$ANCHORBASE_URL/app" > /dev/null && break; sleep 1; done
+
+      - name: Install the browser
+        working-directory: tests/studio
+        run: |
+          npm ci || npm install
+          npx playwright@1.57.0 install --with-deps chromium
+
+      - name: Run the studio tests
+        working-directory: tests/studio
+        run: npm test
+
+      - name: Server log
+        if: failure()
+        run: cat "$RUNNER_TEMP/ab/server.log"
+
+  docker:
+    name: Build the Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: anchorbase:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

@@ -1,0 +1,144 @@
+# Pushing a tag such as v0.2.0 runs CI, then publishes the image for linux/amd64 and linux/arm64 to
+# ghcr.io/kartik-ramachandran/anchorbase (tags 0.2.0 and latest), with an SBOM and build provenance attached, signs it
+# with cosign (keyless, through GitHub's OIDC token), and creates a GitHub release with generated notes.
+# A tag with a hyphen (v0.2.0-rc.1) is a pre-release: it does not move latest.
+# It uses only GITHUB_TOKEN.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/kartik-ramachandran/anchorbase
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  image:
+    name: Publish the image
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write # Push to GHCR.
+      id-token: write # Keyless signing with cosign, and provenance attestations.
+      attestations: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Sign in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+          labels: |
+            org.opencontainers.image.title=Anchorbase
+            org.opencontainers.image.licenses=AGPL-3.0-only
+
+      # sbom and provenance attach BuildKit's SBOM and SLSA provenance to the image itself.
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - uses: sigstore/cosign-installer@v3
+
+      - name: Sign the image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      - name: Record provenance in GitHub
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      # A separate SPDX file for the release page, for people who do not pull the image's attestations.
+      - name: SBOM file
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          format: spdx-json
+          output-file: anchorbase-sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Keep the SBOM for the release
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: anchorbase-sbom.spdx.json
+
+  release:
+    name: GitHub release
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # Create the release.
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sbom
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          prerelease=""
+          case "$TAG" in *-*) prerelease="--prerelease" ;; esac
+          cat > notes.md <<EOF
+          Image: \`${IMAGE}:${TAG#v}\` (\`${IMAGE}@${DIGEST}\`), for linux/amd64 and linux/arm64.
+
+          Check its signature:
+
+          \`\`\`
+          cosign verify ${IMAGE}@${DIGEST} \\
+            --certificate-identity-regexp '^https://github.com/${GH_REPO}/.github/workflows/release.yml@refs/tags/' \\
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          \`\`\`
+
+          Or with the GitHub CLI: \`gh attestation verify oci://${IMAGE}@${DIGEST} --repo ${GH_REPO}\`
+          EOF
+          gh release create "$TAG" anchorbase-sbom.spdx.json \
+            --title "$TAG" --generate-notes --notes-file notes.md --verify-tag $prerelease

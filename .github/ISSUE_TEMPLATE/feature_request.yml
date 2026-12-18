@@ -1,0 +1,37 @@
+name: Feature request
+description: Something Anchorbase should do that it does not do yet.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check docs/ROADMAP.md and the open issues first: it may already be planned.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you are trying to do, and what stops you today.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like
+      description: How it could work. API shapes, settings or screens help.
+    validations:
+      required: true
+
+  - type: textarea
+    id: audit
+    attributes:
+      label: Approvals and the audit log
+      description: >
+        Every change in Anchorbase goes through one write path: permissions, then approval if needed, then the audit
+        log. If this feature changes data, say how it fits that path.
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Other ways you considered
