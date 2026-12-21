@@ -148,7 +148,7 @@ jobs:
 
   studio-browser:
     name: Studio in a browser
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04   # Playwright 1.57 has no Chromium build for Ubuntu 26.04 (ubuntu-latest)
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
