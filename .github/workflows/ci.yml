@@ -174,8 +174,9 @@ jobs:
           ConnectionStrings__Anchorbase="Data Source=$RUNNER_TEMP/ab/anchor.db" \
           Anchorbase__AdminKey=$ANCHORBASE_ADMIN_KEY Anchorbase__StorageRoot="$RUNNER_TEMP/ab/files" \
           Anchorbase__Embeddings__Provider=none Anchorbase__AuthRequestsPerMinute=10000 \
-          nohup dotnet src/Anchorbase.Api/bin/Release/net10.0/Anchorbase.Api.dll --contentRoot src/Anchorbase.Api > "$RUNNER_TEMP/ab/server.log" 2>&1 &
-          for i in $(seq 1 60); do curl -fs "$ANCHORBASE_URL/app" > /dev/null && break; sleep 1; done
+          nohup dotnet src/Anchorbase.Api/bin/Release/net10.0/Anchorbase.Api.dll --contentRoot "$PWD/src/Anchorbase.Api" > "$RUNNER_TEMP/ab/server.log" 2>&1 &
+          for i in $(seq 1 60); do curl -fs "$ANCHORBASE_URL/app" > /dev/null && exit 0; sleep 1; done
+          echo "The server did not start."; exit 1
 
       - name: Install the browser
         working-directory: tests/studio

@@ -58,6 +58,7 @@ public sealed class TestHost : WebApplicationFactory<Program>
         builder.UseSetting("Anchorbase:Embeddings:WorkerSeconds", "0"); // And run the embedding worker themselves.
         builder.UseSetting("Anchorbase:GovernanceWorkerSeconds", "0"); // And the governance worker (notifications, expiry, checks).
         builder.UseSetting("Anchorbase:AuditForwardSeconds", "0"); // And the SIEM forwarder.
+        builder.UseSetting("Anchorbase:Streams:TriggerPollMilliseconds", "3600000"); // And functions on topics: this worker would take their messages first.
         builder.UseSetting("Anchorbase:Backups:EveryHours", "0"); // Tests back up when they mean to.
         foreach (var (key, value) in Settings) builder.UseSetting(key, value);
         builder.ConfigureTestServices(s => ExtraServices?.Invoke(s));

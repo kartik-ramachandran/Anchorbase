@@ -42,7 +42,7 @@ public sealed class SiemTests
         Assert.Null(sink["headerValue"]);
 
         var forwarder = host.Services.GetRequiredService<AuditForwarder>();
-        (await p.Owner.PostAsJsonAsync($"/v1/projects/{p.Id}/collections/invoices/records", new { id = "i1", data = new { total = 120 } })).EnsureSuccessStatusCode();
+        (await p.Owner.PostAsJsonAsync($"/v1/projects/{p.Id}/collections/invoices/records", new { id = "i1", data = new { total = 98765.4321 } })).EnsureSuccessStatusCode();
         await forwarder.RunOnceAsync(CancellationToken.None);
         var batch = Assert.Single(collector.Received);
         Assert.Equal("Splunk 00000000-test", batch.Auth);
@@ -50,7 +50,7 @@ public sealed class SiemTests
         Assert.Contains("\"sourcetype\":\"anchorbase:project\"", batch.Body);
         Assert.Contains("record.created", batch.Body);
         Assert.DoesNotContain("collection.created", batch.Body);
-        Assert.DoesNotContain("120", batch.Body);
+        Assert.DoesNotContain("98765.4321", batch.Body); // A value no hash can contain by chance.
 
         // The collector is down: nothing is lost, and the next pass sends what was missed.
         collector.Down = true;
@@ -72,14 +72,14 @@ public sealed class SiemTests
         using var host = new TestHost();
         var p = await host.CreateProjectAsync("Export");
         (await p.Owner.PostAsJsonAsync($"/v1/projects/{p.Id}/collections", new { name = "invoices", fields = new object[] { new { name = "total", type = "number" } } })).EnsureSuccessStatusCode();
-        (await p.Owner.PostAsJsonAsync($"/v1/projects/{p.Id}/collections/invoices/records", new { id = "i1", data = new { total = 120 } })).EnsureSuccessStatusCode();
+        (await p.Owner.PostAsJsonAsync($"/v1/projects/{p.Id}/collections/invoices/records", new { id = "i1", data = new { total = 98765.4321 } })).EnsureSuccessStatusCode();
         var head = (await (await p.Owner.GetAsync($"/v1/projects/{p.Id}")).Json())["lastSeq"]!.GetValue<long>();
 
         var lines = (await p.Owner.GetStringAsync($"/v1/projects/{p.Id}/audit/export")).Split('\n', StringSplitOptions.RemoveEmptyEntries);
         Assert.Equal(head, lines.Length);
         Assert.Equal("record.created", JsonNode.Parse(lines[^1])!["action"]!.GetValue<string>());
         Assert.Null(JsonNode.Parse(lines[^1])!["after"]);
-        Assert.Contains("120", (await p.Owner.GetStringAsync($"/v1/projects/{p.Id}/audit/export?after={head - 1}&includeData=true")));
+        Assert.Contains("98765.4321", (await p.Owner.GetStringAsync($"/v1/projects/{p.Id}/audit/export?after={head - 1}&includeData=true")));
 
         var cef = (await p.Owner.GetStringAsync($"/v1/projects/{p.Id}/audit/export?format=cef")).Split('\n', StringSplitOptions.RemoveEmptyEntries);
         Assert.StartsWith("CEF:0|Anchorbase|Anchorbase|1|record.created|record created|3|", cef[^1]);
