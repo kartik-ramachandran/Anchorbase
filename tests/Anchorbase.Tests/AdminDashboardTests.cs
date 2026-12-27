@@ -124,7 +124,7 @@ public sealed class AdminDashboardTests
         var userId = person["id"]!.GetValue<string>();
         Assert.Equal(1, person["sessions"]!.GetValue<int>());
         Assert.Equal("Tasman Traders", person["organizations"]![0]!["name"]!.GetValue<string>());
-        Assert.Equal(1, (await OkAsync(await admin.GetAsync($"/v1/admin/orgs/{orgId}")))["people"]!.AsArray().Count);
+        Assert.Single((await OkAsync(await admin.GetAsync($"/v1/admin/orgs/{orgId}")))["people"]!.AsArray());
 
         await OkAsync(await admin.PostAsJsonAsync($"/v1/admin/users/{userId}/suspend", new { reason = "Left the company." }));
         Assert.Equal(HttpStatusCode.Unauthorized, (await browser.GetAsync("/auth/me")).StatusCode);

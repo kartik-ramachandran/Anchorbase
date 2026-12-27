@@ -175,4 +175,4 @@ Each test creates projects of its own. Without the two variables, the server tes
 
 ## License
 
-AGPL-3.0-only, like the rest of Anchorbase.
+MIT ([LICENSE](LICENSE)). The Anchorbase server itself is AGPL-3.0.

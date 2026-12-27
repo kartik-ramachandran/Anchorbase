@@ -213,4 +213,4 @@ Each test module makes its own project. The sign-in tests make many sign-in requ
 
 ## License
 
-AGPL-3.0-only, like Anchorbase.
+MIT ([LICENSE](LICENSE)). The Anchorbase server itself is AGPL-3.0.

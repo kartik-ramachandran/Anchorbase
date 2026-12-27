@@ -127,8 +127,8 @@ public sealed class ResumableUploadTests(TestHost host) : IClassFixture<TestHost
         Assert.Equal(Invoice, await download.Content.ReadAsByteArrayAsync());
         Assert.Equal(TimeSpan.FromHours(1), download.Headers.CacheControl?.MaxAge);
         Assert.Null(await OffsetAsync(p.Owner, upload)); // Finished uploads are gone.
-        Assert.False(Directory.EnumerateFiles(host.StorageRoot, "*", SearchOption.AllDirectories)
-            .Any(f => f.Contains(Path.Combine("resumable", p.Id), StringComparison.Ordinal)));
+        Assert.DoesNotContain(Directory.EnumerateFiles(host.StorageRoot, "*", SearchOption.AllDirectories),
+            f => f.Contains(Path.Combine("resumable", p.Id), StringComparison.Ordinal));
 
         // Supabase's path takes the project from the key; the first bytes may come with the creation.
         var whole = Tus(HttpMethod.Post, "/storage/v1/upload/resumable", Invoice);

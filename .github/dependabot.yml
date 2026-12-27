@@ -13,6 +13,18 @@ updates:
     groups:
       nuget-minor-and-patch:
         update-types: [minor, patch]
+    # Packages that follow .NET's own version move to a new major with the app's target framework, not before.
+    ignore:
+      - dependency-name: "Microsoft.AspNetCore.*"
+        update-types: [version-update:semver-major]
+      - dependency-name: "Microsoft.EntityFrameworkCore*"
+        update-types: [version-update:semver-major]
+      - dependency-name: "Microsoft.Extensions.*"
+        update-types: [version-update:semver-major]
+      - dependency-name: "Microsoft.Bcl.*"
+        update-types: [version-update:semver-major]
+      - dependency-name: "Npgsql*"
+        update-types: [version-update:semver-major]
 
   - package-ecosystem: npm
     directory: /tools/vscode
@@ -21,6 +33,12 @@ updates:
     groups:
       npm-minor-and-patch:
         update-types: [minor, patch]
+    # The extension's types follow the oldest VS Code it supports (engines.vscode) and the Node that VS Code runs.
+    ignore:
+      - dependency-name: "@types/vscode"
+        update-types: [version-update:semver-major, version-update:semver-minor]
+      - dependency-name: "@types/node"
+        update-types: [version-update:semver-major]
 
   - package-ecosystem: docker
     directories:
@@ -28,6 +46,12 @@ updates:
       - /scripts/demo
     schedule:
       interval: weekly
+    # The images move to a new .NET with the app's target framework.
+    ignore:
+      - dependency-name: "dotnet/sdk"
+        update-types: [version-update:semver-major]
+      - dependency-name: "dotnet/aspnet"
+        update-types: [version-update:semver-major]
 
   - package-ecosystem: github-actions
     directory: /

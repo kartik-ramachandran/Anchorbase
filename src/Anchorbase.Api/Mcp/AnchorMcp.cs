@@ -298,7 +298,7 @@ public static class AnchorMcp
                 "submit_changes" => await SubmitSetAsync(principal, projectId, args, records, ct),
 
                 "run_sql" => await services.GetRequiredService<SqlEditor>().RunAsync(principal, projectId, Str(args, "query"), false,
-                    args.TryGetValue("maxRows", out var mr) && mr.ValueKind == System.Text.Json.JsonValueKind.Number ? mr.GetInt32() : 200, ct),
+                    args is not null && args.TryGetValue("maxRows", out var mr) && mr.ValueKind == System.Text.Json.JsonValueKind.Number ? mr.GetInt32() : 200, ct),
                 "propose_schema_change" => await services.GetRequiredService<SchemaProposals>().ProposeAsync(principal, projectId,
                     System.Text.Json.JsonSerializer.Deserialize<SchemaProposalBody>(System.Text.Json.JsonSerializer.Serialize(args), Json.Web)!, ct),
                 "comment_on_proposal" => await services.GetRequiredService<ProposalService>().CommentAsync(principal, projectId, Str(args, "id"), Str(args, "text"), ct),

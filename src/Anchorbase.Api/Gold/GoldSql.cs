@@ -180,7 +180,7 @@ public sealed partial class GoldService
             "WITH st AS (SELECT DISTINCT ON (\"Collection\", \"RecordId\") \"Collection\" AS c, \"RecordId\" AS id, CAST(\"AfterJson\" AS jsonb) AS d " +
             $"FROM \"AuditEntries\" WHERE \"ProjectId\" = @r0 AND \"Collection\" IN ({tables}) AND \"Seq\" <= @r2 AND \"Action\" LIKE 'record.%' " +
             "ORDER BY \"Collection\", \"RecordId\", \"Seq\" DESC) SELECT src0.d");
-        for (var i = 0; i < d.Joins.Count; i++) sql.Append(" || ").Append(JoinedFields(d.Joins[i], $"j{i}.d"));
+        for (var i = 0; i < d.Joins!.Count; i++) sql.Append(" || ").Append(JoinedFields(d.Joins[i], $"j{i}.d"));
         sql.Append(" FROM st AS src0");
         for (var i = 0; i < d.Joins.Count; i++)
             sql.Append($" LEFT JOIN st AS j{i} ON j{i}.c = {Lit(d.Joins[i].Table)} AND j{i}.d IS NOT NULL AND j{i}.id = src0.d ->> {Lit(d.Joins[i].Field)}");

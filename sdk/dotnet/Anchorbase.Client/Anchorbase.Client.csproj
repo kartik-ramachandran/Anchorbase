@@ -13,7 +13,7 @@
     <Version>0.1.0</Version>
     <Authors>Anchorbase contributors</Authors>
     <Description>Client for Anchorbase: rows with approvals, sign-in, storage, functions, jobs, streams and realtime.</Description>
-    <PackageLicenseExpression>AGPL-3.0-only</PackageLicenseExpression>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/kartik-ramachandran/Anchorbase</PackageProjectUrl>
     <RepositoryUrl>https://github.com/kartik-ramachandran/Anchorbase</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
@@ -23,6 +23,7 @@
 
   <ItemGroup>
     <None Include="..\README.md" Pack="true" PackagePath="\" />
+    <None Include="..\LICENSE" Pack="true" PackagePath="\" />
   </ItemGroup>
 
 </Project>

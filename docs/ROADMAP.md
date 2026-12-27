@@ -24,7 +24,7 @@ Anchorbase is for teams whose business data is changed by AI agents. What it doe
 
 - **An independent security review** of the code and a running deployment, with its findings published.
 - **SAML extras:** encrypted assertions, signed requests, single logout and scheduled metadata refresh.
-- **Signed releases:** container images and binaries signed in CI, with provenance. The release workflow is written; it needs signing keys and a registry.
+- **Published client libraries:** the SDKs on npm, NuGet and PyPI, and the CLI as a .NET tool. Container images are already published, signed, to GitHub's registry on every release tag.
 
 ## Running it
 

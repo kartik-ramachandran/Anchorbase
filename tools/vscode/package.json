@@ -4,7 +4,7 @@
   "description": "Browse an Anchorbase project from VS Code: tables, gold tables, approvals and the audit log; run read-only SQL on silver, search by meaning, and connect VS Code's agents to the project over MCP.",
   "version": "0.1.0",
   "publisher": "anchorbase",
-  "license": "AGPL-3.0-only",
+  "license": "MIT",
   "engines": { "vscode": "^1.100.0" },
   "categories": ["Other", "Data Science", "AI"],
   "main": "./out/extension.js",
@@ -120,6 +120,6 @@
   "devDependencies": {
     "@types/node": "^22.0.0",
     "@types/vscode": "~1.100.0",
-    "typescript": "^5.9.0"
+    "typescript": "^7.0.2"
   }
 }

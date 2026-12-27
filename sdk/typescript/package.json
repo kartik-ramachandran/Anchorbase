@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Client for Anchorbase: rows with approvals, sign-in, storage, functions, jobs, streams, realtime and GraphQL.",
   "author": "Anchorbase contributors",
-  "license": "AGPL-3.0-only",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/kartik-ramachandran/Anchorbase.git",
@@ -20,7 +20,7 @@
       "import": "./dist/index.js"
     }
   },
-  "files": ["dist", "README.md"],
+  "files": ["dist", "README.md", "LICENSE"],
   "sideEffects": false,
   "engines": {
     "node": ">=18"

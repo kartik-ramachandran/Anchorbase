@@ -16,7 +16,7 @@
     <Authors>Anchorbase contributors</Authors>
     <Company>Anchorbase contributors</Company>
     <Description>The Anchorbase command line: sign in, manage tables as code, generate types, deploy functions, seed data and check the audit log.</Description>
-    <PackageLicenseExpression>AGPL-3.0-only</PackageLicenseExpression>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <RepositoryUrl>https://github.com/kartik-ramachandran/Anchorbase</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageProjectUrl>https://github.com/kartik-ramachandran/Anchorbase</PackageProjectUrl>
@@ -27,6 +27,7 @@
 
   <ItemGroup>
     <None Include="..\README.md" Pack="true" PackagePath="\" />
+    <None Include="..\LICENSE" Pack="true" PackagePath="\" />
     <InternalsVisibleTo Include="Anchorbase.Cli.Tests" />
   </ItemGroup>
 
