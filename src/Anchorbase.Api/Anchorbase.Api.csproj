@@ -8,8 +8,8 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Anthropic" Version="13.20.0" />
-    <PackageReference Include="AWSSDK.S3" Version="4.1.4.2" />
+    <PackageReference Include="Anthropic" Version="13.25.0" />
+    <PackageReference Include="AWSSDK.S3" Version="4.1.100.2" />
     <PackageReference Include="Azure.Storage.Blobs" Version="12.30.2" />
     <PackageReference Include="Cronos" Version="0.13.0" />
     <PackageReference Include="DnsClient" Version="1.8.0" />
@@ -23,17 +23,17 @@
     <PackageReference Include="Microsoft.Data.SqlClient" Version="8.0.0" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.16" />
     <PackageReference Include="ITfoxtec.Identity.Saml2" Version="4.23.1" />
-    <PackageReference Include="Microsoft.IdentityModel.Protocols.OpenIdConnect" Version="8.25.0" />
+    <PackageReference Include="Microsoft.IdentityModel.Protocols.OpenIdConnect" Version="8.26.0" />
     <!-- Not used directly: keeps the SAML token handler ITfoxtec brings in on the same IdentityModel version as the rest. -->
     <PackageReference Include="Microsoft.IdentityModel.Tokens.Saml" Version="8.25.0" />
     <PackageReference Include="MySqlConnector" Version="3.0.0" />
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.4" />
-    <PackageReference Include="ModelContextProtocol.AspNetCore" Version="2.2.0" />
+    <PackageReference Include="ModelContextProtocol.AspNetCore" Version="2.5.0" />
     <PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" Version="1.22.0" />
     <PackageReference Include="OpenTelemetry.Extensions.Hosting" Version="1.22.0" />
-    <PackageReference Include="OpenTelemetry.Instrumentation.AspNetCore" Version="1.21.0" />
-    <PackageReference Include="OpenTelemetry.Instrumentation.Http" Version="1.21.0" />
-    <PackageReference Include="OpenTelemetry.Instrumentation.Runtime" Version="1.21.0" />
+    <PackageReference Include="OpenTelemetry.Instrumentation.AspNetCore" Version="1.22.0" />
+    <PackageReference Include="OpenTelemetry.Instrumentation.Http" Version="1.22.0" />
+    <PackageReference Include="OpenTelemetry.Instrumentation.Runtime" Version="1.22.0" />
     <PackageReference Include="Parquet.Net" Version="6.1.0" />
     <!-- Image transformations (MIT). The Linux native library without system dependencies, for the Debian-based image. -->
     <PackageReference Include="SkiaSharp" Version="3.119.4" />
