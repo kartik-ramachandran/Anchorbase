@@ -118,8 +118,8 @@
     "package": "npx --yes @vscode/vsce package --no-dependencies --allow-missing-repository"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
+    "@types/node": "^22.20.8",
     "@types/vscode": "~1.100.0",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }
