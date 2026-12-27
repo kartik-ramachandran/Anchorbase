@@ -100,8 +100,9 @@ public sealed class RegionMover(
             };
             moving.Hash = AuditChain.Hash(moving);
 
-            var bundle = await BundleAsync(scope.Db, p, ct);
-            bundle.Audit.Add(moving);
+            // Everything but the rows, the log, the messages and the files, which follow in parts: a project of any size
+            // moves without being held in memory whole, and the other region checks it all before it takes it.
+            var bundle = await BundleAsync(scope.Db, p, ct, bulk: false);
             bundle.Project = new Project
             {
                 Id = p.Id, Name = p.Name, Region = toRegion, CreatedAt = p.CreatedAt, LastSeq = moving.Seq, LastAuditHash = moving.Hash,
@@ -109,7 +110,7 @@ public sealed class RegionMover(
             };
             blobNames = bundle.Files.Select(f => f.BlobName).ToList();
 
-            received = await regions.SendAsync(toRegion, HttpMethod.Post, "/internal/v1/projects/receive", bundle, ct, TimeSpan.FromMinutes(10));
+            received = await SendInPartsAsync(toRegion, scope.Db, p.Id, bundle, moving, ct);
 
             // Taken: nothing of the project's data stays here.
             await DeleteDataAsync(scope.Db, p.Id, ct);
@@ -151,7 +152,7 @@ public sealed class RegionMover(
     /// </summary>
     public async Task DeleteProjectAsync(Principal owner, string projectId, string? confirm, CancellationToken ct)
     {
-        if (!owner.IsOwner) throw new ApiError(403, "forbidden", "Only a project admin can delete a project.");
+        if (!owner.IsOwner && owner.Kind != PrincipalKind.Admin) throw new ApiError(403, "forbidden", "Only a project admin can delete a project.");
         Project? project = null;
         List<string> blobNames = [];
         await writer.WriteAsync(projectId, async scope =>
@@ -204,17 +205,72 @@ public sealed class RegionMover(
         }
     }
 
-    internal async Task<ProjectBundle> BundleAsync(AnchorDb ctx, Project p, CancellationToken ct)
+    /// <summary>
+    /// Sends a project to another region in parts: what it is first, then its rows, audit log and stream messages in
+    /// batches, its files and the raw files of its imports one by one, then "finish", when the other region checks the
+    /// whole chain and takes the project in one transaction. If anything fails the other region drops what it was sent.
+    /// </summary>
+    private async Task<JsonNode> SendInPartsAsync(string toRegion, AnchorDb ctx, string id, ProjectBundle meta, AuditEntry last, CancellationToken ct)
+    {
+        var started = await regions.SendAsync(toRegion, HttpMethod.Post, "/internal/v1/projects/transfers", meta, ct, TimeSpan.FromMinutes(2));
+        var transfer = started["transfer"]!.GetValue<string>();
+        var path = $"/internal/v1/projects/transfers/{Uri.EscapeDataString(transfer)}";
+        var size = Math.Clamp(options.Value.MoveBatchSize, 1, 50_000);
+        try
+        {
+            async Task SendAsync<T>(string kind, IAsyncEnumerable<T> items, T? tail = null) where T : class
+            {
+                var batch = new List<T>(size);
+                await foreach (var item in items.WithCancellation(ct))
+                {
+                    batch.Add(item);
+                    if (batch.Count < size) continue;
+                    await regions.SendAsync(toRegion, HttpMethod.Post, $"{path}/{kind}", batch, ct, TimeSpan.FromMinutes(5));
+                    batch.Clear();
+                }
+
+                if (tail is not null) batch.Add(tail);
+                if (batch.Count > 0) await regions.SendAsync(toRegion, HttpMethod.Post, $"{path}/{kind}", batch, ct, TimeSpan.FromMinutes(5));
+            }
+
+            await SendAsync("records", ctx.Records.AsNoTracking().Where(x => x.ProjectId == id).OrderBy(x => x.Collection).ThenBy(x => x.Id).AsAsyncEnumerable());
+            await SendAsync("audit", ctx.AuditEntries.AsNoTracking().Where(x => x.ProjectId == id).OrderBy(x => x.Seq).AsAsyncEnumerable(), last);
+            await SendAsync("messages", ctx.StreamMessages.AsNoTracking().Where(x => x.ProjectId == id)
+                .OrderBy(x => x.Topic).ThenBy(x => x.Partition).ThenBy(x => x.Offset).AsAsyncEnumerable());
+
+            async Task SendFileAsync(string kind, string name, string key)
+            {
+                await using var stream = await blobs.OpenReadAsync(key, ct);
+                using var content = new StreamContent(stream);
+                content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
+                await regions.SendAsync(toRegion, HttpMethod.Put, $"{path}/files?kind={kind}&name={Uri.EscapeDataString(name)}", null, ct, TimeSpan.FromMinutes(30), content);
+            }
+
+            foreach (var f in meta.Files) await SendFileAsync("file", f.BlobName, Storage.StorageService.BlobKey(id, f.BlobName));
+            var sources = Import.ImportService.SourcePrefix(id);
+            await foreach (var key in blobs.ListAsync(sources, ct)) await SendFileAsync("source", key[sources.Length..], key);
+
+            return await regions.SendAsync(toRegion, HttpMethod.Post, $"{path}/finish", new { }, ct, TimeSpan.FromMinutes(30));
+        }
+        catch
+        {
+            try { await regions.SendAsync(toRegion, HttpMethod.Delete, path, null, CancellationToken.None); }
+            catch (ApiError e) { log.LogWarning("Could not tell {Region} to drop the unfinished transfer {Transfer}: {Error}", toRegion, transfer, e.Message); }
+            throw;
+        }
+    }
+
+    internal async Task<ProjectBundle> BundleAsync(AnchorDb ctx, Project p, CancellationToken ct, bool bulk = true)
     {
         var id = p.Id;
         var bundle = new ProjectBundle
         {
             From = options.Value.Region,
             Collections = await ctx.Collections.AsNoTracking().Where(x => x.ProjectId == id).ToListAsync(ct),
-            Records = await ctx.Records.AsNoTracking().Where(x => x.ProjectId == id).ToListAsync(ct),
+            Records = bulk ? await ctx.Records.AsNoTracking().Where(x => x.ProjectId == id).ToListAsync(ct) : [],
             Keys = await ctx.ApiKeys.AsNoTracking().Where(x => x.ProjectId == id).ToListAsync(ct),
             Proposals = await ctx.Proposals.AsNoTracking().Where(x => x.ProjectId == id).ToListAsync(ct),
-            Audit = await ctx.AuditEntries.AsNoTracking().Where(x => x.ProjectId == id).OrderBy(x => x.Seq).ToListAsync(ct),
+            Audit = bulk ? await ctx.AuditEntries.AsNoTracking().Where(x => x.ProjectId == id).OrderBy(x => x.Seq).ToListAsync(ct) : [],
             Tasks = await ctx.A2aTasks.AsNoTracking().Where(x => x.ProjectId == id).ToListAsync(ct),
             Agents = await ctx.RemoteAgents.AsNoTracking().Where(x => x.ProjectId == id).ToListAsync(ct),
             Handoffs = await ctx.Handoffs.AsNoTracking().Where(x => x.ProjectId == id).ToListAsync(ct),
@@ -232,7 +288,7 @@ public sealed class RegionMover(
             AppIdentities = await ctx.AppIdentities.AsNoTracking().Where(x => x.ProjectId == id).ToListAsync(ct),
             Topics = await ctx.StreamTopics.AsNoTracking().Where(x => x.ProjectId == id).ToListAsync(ct),
             StreamHeads = await ctx.StreamPartitions.AsNoTracking().Where(x => x.ProjectId == id).ToListAsync(ct),
-            Messages = await ctx.StreamMessages.AsNoTracking().Where(x => x.ProjectId == id).OrderBy(x => x.Topic).ThenBy(x => x.Partition).ThenBy(x => x.Offset).ToListAsync(ct),
+            Messages = bulk ? await ctx.StreamMessages.AsNoTracking().Where(x => x.ProjectId == id).OrderBy(x => x.Topic).ThenBy(x => x.Partition).ThenBy(x => x.Offset).ToListAsync(ct) : [],
             Groups = await ctx.StreamGroups.AsNoTracking().Where(x => x.ProjectId == id).ToListAsync(ct),
             Cursors = await ctx.StreamCursors.AsNoTracking().Where(x => x.ProjectId == id).ToListAsync(ct),
             Governance = await ctx.Governance.AsNoTracking().Where(x => x.ProjectId == id).ToListAsync(ct),
@@ -241,7 +297,7 @@ public sealed class RegionMover(
             Sinks = await ctx.AuditSinks.AsNoTracking().Where(x => x.OwnerId == id).ToListAsync(ct),
             Branches = await ctx.Branches.AsNoTracking().Where(x => x.ParentId == id).ToListAsync(ct),
         };
-        foreach (var f in bundle.Files)
+        foreach (var f in bulk ? bundle.Files : [])
         {
             await using var stream = await blobs.OpenReadAsync(Storage.StorageService.BlobKey(id, f.BlobName), ct);
             using var buffer = new MemoryStream();
@@ -264,6 +320,7 @@ public sealed class RegionMover(
         await ctx.AppAuthConfigs.Where(x => x.ProjectId == id).ExecuteDeleteAsync(ct);
         await ctx.AppIdentities.Where(x => x.ProjectId == id).ExecuteDeleteAsync(ct);
         await ctx.AppTokens.Where(x => x.ProjectId == id).ExecuteDeleteAsync(ct);
+        await ctx.AppPhoneCodes.Where(x => x.ProjectId == id).ExecuteDeleteAsync(ct);
         await ctx.AppUsers.Where(x => x.ProjectId == id).ExecuteDeleteAsync(ct);
         await ctx.ApiKeys.Where(x => x.ProjectId == id).ExecuteDeleteAsync(ct);
         await ctx.Proposals.Where(x => x.ProjectId == id).ExecuteDeleteAsync(ct);
@@ -297,11 +354,21 @@ public sealed class RegionMover(
     /// Takes in a project moving here. Refuses it unless its audit chain is whole and ends where the sender says.
     /// </summary>
     /// <summary>Takes in a project from a bundle (a move here, or a backup being restored), after checking its chain.</summary>
-    public async Task<(long Entries, string Head)> ReceiveAsync(ProjectBundle bundle, CancellationToken ct, string action = "project.moved_in", string? detail = null)
+    public Task<(long Entries, string Head)> ReceiveAsync(ProjectBundle bundle, CancellationToken ct, string action = "project.moved_in", string? detail = null) =>
+        ReceiveAsync(bundle, new Parts(() => bundle.Records, () => bundle.Audit.OrderBy(e => e.Seq), () => bundle.Messages,
+            bundle.Blobs.Select(kv => new Part("file", kv.Key, () => new MemoryStream(Convert.FromBase64String(kv.Value))))), ct, action, detail);
+
+    /// <summary>A file that travels with a project: one of its stored files, or the raw file of an import.</summary>
+    public sealed record Part(string Kind, string Name, Func<Stream> Open);
+
+    /// <summary>The bulk of a project, read as often as needed (once to check the chain, once to write it).</summary>
+    public sealed record Parts(Func<IEnumerable<RecordRow>> Records, Func<IEnumerable<AuditEntry>> Audit, Func<IEnumerable<StreamMessage>> Messages, IEnumerable<Part> Files);
+
+    public async Task<(long Entries, string Head)> ReceiveAsync(ProjectBundle bundle, Parts parts, CancellationToken ct, string action = "project.moved_in", string? detail = null)
     {
         var here = options.Value.Region;
         var p = bundle.Project;
-        var check = AuditChain.Verify(bundle.Audit.OrderBy(e => e.Seq), p);
+        var check = AuditChain.Verify(parts.Audit(), p);
         if (!check.Valid) throw new ApiError(422, "chain_broken", $"The project's audit chain does not hold together: {check.Problem}");
 
         var existing = await db.Projects.SingleOrDefaultAsync(x => x.Id == p.Id, ct);
@@ -311,11 +378,15 @@ public sealed class RegionMover(
         await Partitions.EnsureAsync(db, p.Id, ct);
 
         // Files first: if anything fails after this, the rows were never written.
-        foreach (var (name, data) in bundle.Blobs)
+        foreach (var file in parts.Files)
         {
-            using var content = new MemoryStream(Convert.FromBase64String(data));
-            await blobs.WriteAsync(Storage.StorageService.BlobKey(p.Id, name), content, "application/octet-stream", ct);
+            await using var content = file.Open();
+            var key = file.Kind == "source" ? Import.ImportService.SourcePrefix(p.Id) + file.Name : Storage.StorageService.BlobKey(p.Id, file.Name);
+            await blobs.WriteAsync(key, content, "application/octet-stream", ct);
         }
+
+        // One transaction: the project arrives whole or not at all. The bulk is written in batches.
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
 
         p.Region = here;
         p.MovedAt = null;
@@ -323,10 +394,8 @@ public sealed class RegionMover(
         p.ConcurrencyStamp = Guid.NewGuid();
         db.Projects.Add(p);
         db.Collections.AddRange(bundle.Collections);
-        db.Records.AddRange(bundle.Records);
         db.ApiKeys.AddRange(bundle.Keys);
         db.Proposals.AddRange(bundle.Proposals);
-        db.AuditEntries.AddRange(bundle.Audit);
         db.A2aTasks.AddRange(bundle.Tasks);
         db.RemoteAgents.AddRange(bundle.Agents);
         db.Handoffs.AddRange(bundle.Handoffs);
@@ -365,7 +434,6 @@ public sealed class RegionMover(
         db.AppIdentities.AddRange(bundle.AppIdentities);
         db.StreamTopics.AddRange(bundle.Topics);
         db.StreamPartitions.AddRange(bundle.StreamHeads);
-        db.StreamMessages.AddRange(bundle.Messages);
         db.StreamGroups.AddRange(bundle.Groups);
         foreach (var c in bundle.Cursors)
         {
@@ -383,6 +451,11 @@ public sealed class RegionMover(
         db.Branches.AddRange(bundle.Branches);
         await db.SaveChangesAsync(ct);
         db.ChangeTracker.Clear();
+        var size = Math.Clamp(options.Value.MoveBatchSize, 1, 50_000);
+        foreach (var batch in parts.Records().Chunk(size)) { db.Records.AddRange(batch); await db.SaveChangesAsync(ct); db.ChangeTracker.Clear(); }
+        foreach (var batch in parts.Audit().Chunk(size)) { db.AuditEntries.AddRange(batch); await db.SaveChangesAsync(ct); db.ChangeTracker.Clear(); }
+        foreach (var batch in parts.Messages().Chunk(size)) { db.StreamMessages.AddRange(batch); await db.SaveChangesAsync(ct); db.ChangeTracker.Clear(); }
+        await tx.CommitAsync(ct);
 
         // The chain carries on here.
         await writer.WriteAsync(p.Id, scope =>

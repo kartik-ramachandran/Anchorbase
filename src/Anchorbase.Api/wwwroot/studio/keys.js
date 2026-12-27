@@ -67,7 +67,7 @@ export function sqlFor(person) {
               : g.collection.startsWith('topic:') ? `TOPIC ${g.collection.slice(6)}`
               : g.collection.startsWith('agent:') ? `AGENT ${g.collection.slice(6)}`
                 : `TABLE ${g.collection}`;
-        const gated = (g.write || g.delete) && g.requireApproval ? '  -- changes wait for approval' : '';
+        const gated = ((g.write || g.delete) && g.requireApproval ? '  -- changes wait for approval' : '') + (g.schema ? '  -- may propose ALTER TABLE' : '');
         return `GRANT ${privs} ON ${target} TO ${who};${gated}`;
       });
       if (person.canApprove) lines.push('-- plus: approve changes');
@@ -160,6 +160,7 @@ export function customAccessDrawer(person, targets, save) {
         h('div', { class: 'grant-flags' },
           ['read', 'write', 'delete'].map((flag) => h('label', { class: 'check' },
             h('input', { type: 'checkbox', checked: g[flag], onchange: (e) => { g[flag] = e.target.checked; refresh(); } }), flag)),
+          schemaFlag(g, refresh),
           toggle('Changes need approval', g.requireApproval, (v) => { g.requireApproval = v; refresh(); })));
       list.append(row);
     }
@@ -185,11 +186,17 @@ export function customAccessDrawer(person, targets, save) {
   }, true);
 }
 
+/** "Ask for table changes": the grant lets an agent propose new tables, fields and indexes for a project admin to approve. */
+function schemaFlag(g, onChange) {
+  return h('label', { class: 'check', title: 'May propose new tables, fields and indexes. A project admin approves each one; dropping tables is never allowed.' },
+    h('input', { type: 'checkbox', checked: !!g.schema, onchange: (e) => { g.schema = e.target.checked; onChange?.(); } }), 'ask for table changes');
+}
+
 export function grantSummary(key) {
   if (key.kind === 'owner') return ['Everything, can approve'];
   return key.grants.map((g) => {
     const can = [g.read && 'read', g.write && 'write', g.delete && 'delete'].filter(Boolean).join(', ') || 'nothing';
-    const how = g.write || g.delete ? (g.requireApproval ? ' (needs approval)' : ' (direct)') : '';
+    const how = (g.write || g.delete ? (g.requireApproval ? ' (needs approval)' : ' (direct)') : '') + (g.schema ? ', may ask for table changes' : '');
     const limits = [g.fields?.length && `only ${g.fields.join(', ')}`, g.masked?.length && `masked ${g.masked.join(', ')}`, g.rows && `rows where ${g.rows}`].filter(Boolean);
     return `${g.collection === '*' ? 'Everything' : g.collection}: ${can}${how}${limits.length ? ` · ${limits.join(' · ')}` : ''}`;
   });
@@ -331,6 +338,7 @@ export function createKeyForm(roles, targets) {
       h('div', { class: 'grant-flags' },
         ['read', 'write', 'delete'].map((flag) => h('label', { class: 'check' },
           h('input', { type: 'checkbox', checked: g[flag], onchange: (e) => { g[flag] = e.target.checked; } }), flag)),
+        schemaFlag(g),
         toggle('Needs approval', true, (v) => { g.requireApproval = v; })),
       grantLimits(g));
     grants.push(g);

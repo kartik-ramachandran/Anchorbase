@@ -19,10 +19,12 @@ namespace Anchorbase.Api.Accounts;
 /// <summary>
 /// Single sign-on per organisation, over OpenID Connect (authorization code with PKCE). Works with Microsoft Entra ID,
 /// Okta, Google Workspace, Auth0, Keycloak and any other OIDC provider. The ID token's signature, issuer, audience,
-/// lifetime and nonce are all checked, and the email must be on one of the organisation's domains.
+/// lifetime and nonce are all checked, and the email must be on one of the organisation's domains. An organisation can
+/// use SAML 2.0 instead (<see cref="SamlService"/>); sign-ins start here either way.
 /// </summary>
 public sealed class SsoService(
-    AccountService accounts, ControlDb db, IHttpClientFactory httpFactory, IDataProtectionProvider protection, IOptions<AnchorOptions> options)
+    AccountService accounts, ControlDb db, IHttpClientFactory httpFactory, IDataProtectionProvider protection, IOptions<AnchorOptions> options,
+    SamlService saml)
 {
     public const string HttpClientName = "sso";
     public const string StateCookie = "ab_sso";
@@ -58,6 +60,8 @@ public sealed class SsoService(
         else if (!string.IsNullOrWhiteSpace(orgSlug)) org = await db.Organizations.AsNoTracking().SingleOrDefaultAsync(o => o.Slug == orgSlug, ct);
         if (org is not { SsoEnabled: true })
             throw new ApiError(404, "no_sso", "Single sign-on is not set up for that email address. Sign in with your password instead.");
+
+        if (org.SsoProtocol == SamlService.Protocol) return await saml.StartAsync(http, org, SafeNext(next), ct);
 
         var config = await DiscoverAsync(org.SsoIssuer!, ct);
         var pending = new Pending(org.Id, Random(), Random(), Random(), SafeNext(next), Clock.Now().AddMinutes(10));
@@ -105,7 +109,8 @@ public sealed class SsoService(
         if (string.IsNullOrEmpty(code)) throw new ApiError(400, "sso_failed", "The identity provider did not send a sign-in code.");
 
         var org = await db.Organizations.AsNoTracking().SingleOrDefaultAsync(o => o.Id == pending.OrgId, ct);
-        if (org is not { SsoEnabled: true }) throw new ApiError(400, "no_sso", "Single sign-on is no longer set up for this organisation.");
+        if (org is not { SsoEnabled: true } || org.SsoProtocol == SamlService.Protocol)
+            throw new ApiError(400, "no_sso", "Single sign-on is no longer set up for this organisation.");
         var config = await DiscoverAsync(org.SsoIssuer!, ct);
 
         // Exchange the code (with the PKCE verifier and the client secret) for tokens.

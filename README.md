@@ -33,13 +33,13 @@ It's a backend on PostgreSQL (REST, GraphQL, MCP, Agent2Agent, realtime, Kafka-s
 | | |
 |---|---|
 | **Approvals** | Per table, per key: an agent's change is applied, or held as a proposal with its reason until a person approves or rejects it. Agents can never approve, and nobody approves their own change. A proposal for a row that changed since is refused, so old proposals never overwrite newer work. |
-| **Rules for agents** | Policies decide by what a change does (`credit_limit increases_by_pct 20` needs two people; deleting a paid invoice is refused). Changes go as one change set, can be tried first (dry run) and undone afterwards. Keys can see only some fields and rows, expire, rotate, have a daily budget, and are paused automatically if they run wild; one switch stops every agent. Everything an agent reads is logged too. |
+| **Rules for agents** | Policies decide by what a change does (`credit_limit increases_by_pct 20` needs two people; deleting a paid invoice is refused). Changes go as one change set, can be tried first (dry run) and undone afterwards. Keys can see only some fields and rows, expire, rotate, have a daily budget, and are paused automatically if they run wild; one switch stops every agent. Agents can propose new tables and fields, and their file uploads can wait for approval too. Everything an agent reads is logged. |
 | **A tamper-evident audit log** | Every change, with its before, after, author and reason, in a hash chain. It is checked on a schedule, its head is signed and published outside the database, and one click checks the chain and every row against it, naming any field edited directly in the database. A person's data can be erased without breaking the chain, and the log streams to Splunk, Datadog or any SIEM. |
-| **An API agents can use** | REST (PostgREST-style filters, embedded related rows, keyset paging, idempotent retries), GraphQL, MCP for AI agents (with keys or OAuth), Agent2Agent for agent-to-agent handoffs, realtime, and sync for offline clients. SDKs for TypeScript, Python and .NET, and a CLI. |
-| **A studio** | Tables and schemas, rows, approvals (also on a phone), agent activity, rules, audit log, storage, webhooks, imports, a SQL editor, edge functions, sign-in for your app's users, teams and SSO, regions, backups and branches, a command palette (Ctrl+K) that searches everything, and an assistant (Octa). |
+| **An API agents can use** | REST (PostgREST-style filters, embedded related rows, keyset paging, idempotent retries), GraphQL (aggregates, keyset cursors, subscriptions), read-only SQL held to each key's grants, MCP for AI agents (with keys or OAuth), Agent2Agent for agent-to-agent handoffs, realtime, and sync for offline clients. SDKs for TypeScript, Python and .NET, and a CLI. |
+| **A studio** | Tables and schemas, rows, approvals (also on a phone), agent activity, rules, audit log, storage, webhooks, imports, a SQL editor, edge functions, sign-in for your app's users, teams and SSO, regions, backups and branches, a command palette (Ctrl+K) that searches everything, an assistant (Octa), and an admin dashboard (`/admin`) for whoever runs the deployment. |
 | **Streams, and the Kafka protocol** | Topics with partitions, retention, replay and consumer groups. Every table is also a stream of its changes. Kafka clients connect with a project key and get its grants; an agent's messages can wait for approval like its row changes; every message is hash-chained. Several servers make one Kafka cluster. |
-| **Data layers** | *Silver*: a typed PostgreSQL copy of every table, for SQL and BI tools. *Gold*: aggregates kept up to date from the audit log. *Lake*: the audit log exported to Parquet. |
-| **The rest of a backend** | File storage (disk, S3, Azure Blob), webhooks, imports from SQL dumps, CSV or live databases, vector search, edge functions in JavaScript or TypeScript with cron and jobs, constraints (unique, defaults, checks, cascades), preview branches, checked backups, and sign-in for your own app's users with policies. |
+| **Data layers** | *Silver*: a typed PostgreSQL copy of every table, for SQL and BI tools. *Gold*: aggregates kept up to date from the audit log, also over joined tables. *Lake*: the audit log exported to Parquet. |
+| **The rest of a backend** | File storage (disk, S3, Azure Blob) with resumable uploads and image resizing, webhooks, imports from SQL dumps, CSV or live databases, vector search, edge functions in JavaScript or TypeScript with cron and jobs, constraints (unique, defaults, checks, cascades), preview branches, checked backups, and sign-in for your own app's users (email, magic links, phone codes, OAuth, MFA) with policies. |
 | **Data residency** | Each project lives in one region, which can be on any cloud, and can move later. Organisations can be held to their regions, and a database refuses a server from the wrong region. |
 
 ## Do I need to install PostgreSQL?
@@ -112,7 +112,7 @@ Then open http://localhost:5310. (Plain `dotnet run` uses the development settin
 
 ## The ideas in five minutes
 
-**Organisations and people.** People sign up and belong to organisations, with roles (owner, admin, member, viewer). An organisation can require single sign-on through its own identity provider (OpenID Connect).
+**Organisations and people.** People sign up and belong to organisations, with roles (owner, admin, member, viewer). An organisation can require single sign-on through its own identity provider (OpenID Connect or SAML 2.0).
 
 **Projects.** A project is one app's or one team's data: its tables, rows, files, keys and audit log, **in a PostgreSQL database of its own** (a SQLite file of its own on SQLite), created when you make the project and dropped when you delete it. A project lives in one region. In a project, a person is an *admin* (everything), *editor* (change data and approve), *viewer* (read) or *custom* (exact grants per table).
 
@@ -212,7 +212,7 @@ All project endpoints are under `/v1/projects/{project}`. Send `Authorization: B
 
 | Caller | Sends | Can |
 |---|---|---|
-| Platform admin | the `AdminKey` | Create projects; nothing inside them |
+| Platform admin | the `AdminKey`, or a signed-in account listed in `Anchorbase:PlatformAdmins` | Create projects and run the platform from `/admin`; nothing inside projects |
 | Project owner | an owner key | Everything in that project |
 | Agent | an agent key | What its grants say; changes may need approval |
 | Person in the studio | a session cookie | What their project role says |
@@ -240,7 +240,7 @@ Several changes at once: `POST /sync/push` (each with its own outcome), or `POST
 
 ### GraphQL
 
-`POST /v1/projects/{project}/graphql` (or `/graphql/v1` with a project key). The schema is built from the tables your key can read: collections with filters, ordering, cursors and references both ways, and mutations that go through approvals and the audit log like any other change.
+`POST /v1/projects/{project}/graphql` (or `/graphql/v1` with a project key). The schema is built from the tables your key can read: collections with filters, ordering, keyset cursors, aggregates (count, sum, avg, min, max) and references both ways, mutations that go through approvals and the audit log like any other change, and subscriptions to row changes over WebSocket (`graphql-transport-ws`). See [GraphQL](docs/GRAPHQL.md).
 
 ### Realtime
 
@@ -262,7 +262,7 @@ Messages with the same key stay in order. A group shares the partitions among it
 
 ### Storage
 
-Buckets with size and type limits: `POST /buckets`, then `PUT`/`GET`/`DELETE /buckets/{bucket}/files/{path}`. Public buckets are served at `/storage/v1/public/…`; private files through signed links (`POST /buckets/{bucket}/sign`). Every upload is audited with its SHA-256. Files live on disk, in S3 (or anything that speaks S3) or Azure Blob.
+Buckets with size and type limits: `POST /buckets`, then `PUT`/`GET`/`DELETE /buckets/{bucket}/files/{path}`. Public buckets are served at `/storage/v1/public/…`; private files through signed links (`POST /buckets/{bucket}/sign`). Every upload is audited with its SHA-256. Large files go up with tus at `/storage/v1/upload/resumable`; images resize on read (`?width=300&format=webp`). An agent's upload can wait for approval (202, and a proposal). Files live on disk, in S3 (or anything that speaks S3) or Azure Blob. See [Storage](docs/STORAGE.md).
 
 ### Webhooks
 
@@ -270,7 +270,7 @@ Buckets with size and type limits: `POST /buckets`, then `PUT`/`GET`/`DELETE /bu
 
 ### SQL
 
-`POST /v1/projects/{project}/sql { "query", "preview"? }` (PostgreSQL). Queries run with all of PostgreSQL on silver, as a role that can only read it. `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` and `CREATE`, `ALTER`, `DROP`, `COMMENT ON TABLE` run through Anchorbase: checked, audited, held for approval where a key needs it, at most 5,000 rows a statement. `preview: true` says what would change without changing it. Other statements are refused. For BI tools, the studio hands out a read-only connection string.
+`POST /v1/projects/{project}/sql { "query", "preview"? }` (PostgreSQL). Queries run with all of PostgreSQL on silver, as a role that can only read it. `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` and `CREATE`, `ALTER`, `DROP`, `COMMENT ON TABLE` run through Anchorbase: checked, audited, held for approval where a key needs it, at most 5,000 rows a statement. `preview: true` says what would change without changing it. Other statements are refused. For BI tools, the studio hands out a read-only connection string. Agents can query too, read-only, on views made from their grants (hidden fields left out, masked ones masked, only their rows).
 
 ### Edge functions, cron and jobs
 
@@ -310,7 +310,8 @@ Turn it on under **Authentication**. Your app then talks to `/v1/projects/{proje
 |---|---|
 | `POST /auth/signup` | `{ email, password, data? }` |
 | `POST /auth/token` | `{ grantType: "password", email, password }` or `{ grantType: "refresh_token", refreshToken }` |
-| `POST /auth/otp` | Email a magic link |
+| `POST /auth/otp` | Email a magic link, or `{ phone }` to text a six-digit code |
+| `POST /auth/verify` | `{ type: "sms", phone, token }` signs in with the code |
 | `POST /auth/recover` | Email a password reset link |
 | `GET /auth/authorize?provider=google&redirect_to=…` | Sign in with Google, GitHub, Microsoft or any OpenID Connect provider |
 | `GET`/`PUT /auth/user`, `POST /auth/logout` | The signed-in user |
@@ -352,13 +353,14 @@ Open your server's address and sign in. Down the side:
 - **Project overview**: what's waiting, and counts.
 - **Database**: schemas as folders, tables with their fields and indexes; rows with history and as-of views; table changes; dropped tables to restore or recover.
 - **SQL editor**: highlighted SQL, tables and columns to click in, history, and a review of every change before it runs.
-- **Approvals**: agents' proposals, change sets and handoffs, with reasons; edit, comment, approve or reject one or many, from the keyboard (`j`/`k`, `a`, `r`, `x`) or a phone.
+- **Approvals**: agents' proposals (rows, table changes and files), change sets and handoffs, with reasons; edit, comment, approve or reject one or many, from the keyboard (`j`/`k`, `a`, `r`, `x`) or a phone.
 - **Agent activity**: what each agent read and changed. **Rules & safety**: approval policies, notifications, and the switch that stops every agent.
 - **Streams**: topics, a live message browser, publishing, the chain check, tables' change streams, and consumer groups with their lag and replay.
 - **Storage**, **Realtime**, **Agents (A2A)**, **Webhooks**, **Edge functions**, **Import data**.
 - **Authentication**: your app's users, sign-in methods and providers, row rules, and what your app needs to connect.
 - **Data layers** (silver, gold, lake), **Audit log** (the check, undo, anchors, downloads and SIEM sinks), **GraphQL** (an explorer), **API docs**, **Access** (keys and people, with field and row limits, expiry, rotation, budgets and pause), **Regions**, **Settings** (usage and limits, backups, branches), **Organisation** (members, invitations, SSO, activity log).
 - **Ctrl+K** (⌘K, or `/`) anywhere: go to a screen, or search tables and rows.
+- **Admin dashboard** (`/admin`): every project, organisation and person in the region, servers, backups and the admin log, with the controls to stop agents, suspend people and change limits. It never shows a project's data.
 
 ## Octa, the assistant
 
@@ -488,6 +490,9 @@ Streams are lighter than row writes. On the same laptop, a Kafka client produced
 | [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) | How it is built, and how to roll it out in an organisation |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Servers, clouds, regions, moves, and the optional services |
 | [docs/STREAMS.md](docs/STREAMS.md) | Streams, consumer groups, tables as streams, and Kafka clients |
+| [docs/GRAPHQL.md](docs/GRAPHQL.md) | GraphQL: aggregates, keyset cursors, batched references and subscriptions |
+| [docs/STORAGE.md](docs/STORAGE.md) | Files: resumable uploads, image transformations and held uploads |
+| [docs/SAML.md](docs/SAML.md) | Single sign-on over SAML 2.0 for an organisation |
 | [docs/FEATURES.md](docs/FEATURES.md) | Everything it does, the full Supabase comparison, known limits |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Running from source, the tests, the demo data |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Speed, and how to reproduce it |
@@ -501,7 +506,7 @@ Streams are lighter than row writes. On the same laptop, a Kafka client produced
 
 ## Working on it
 
-It's .NET 10, with 161 integration tests that run on both PostgreSQL and SQLite (including real Kafka clients against the Kafka listener), browser tests for the studio, and tests for each SDK and the CLI. [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) covers running it from source, the tests and the demo data.
+It's .NET 10, with 226 integration tests that run on both PostgreSQL and SQLite (including real Kafka clients against the Kafka listener), browser tests for the studio, and tests for each SDK and the CLI. [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) covers running it from source, the tests and the demo data.
 
 ## License
 

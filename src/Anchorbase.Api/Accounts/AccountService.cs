@@ -237,6 +237,9 @@ public sealed partial class AccountService(ControlDb db, EmailSender email, Admi
     /// <summary>Starts a session and returns the raw token for the cookie. Only its hash is stored.</summary>
     public async Task<string> StartSessionAsync(User user, string method, string? userAgent, CancellationToken ct)
     {
+        // Every way in (password, authenticator, SSO) ends here, so a suspension holds whichever is used.
+        if (await db.Users.AsNoTracking().Where(u => u.Id == user.Id).Select(u => u.SuspendedAt).SingleAsync(ct) is not null)
+            throw new ApiError(403, "suspended", "This account is suspended. Ask whoever runs this Anchorbase to lift it.");
         var token = Keys.New();
         db.Sessions.Add(new UserSession
         {
@@ -260,7 +263,7 @@ public sealed partial class AccountService(ControlDb db, EmailSender email, Admi
         var session = await db.Sessions.AsNoTracking().SingleOrDefaultAsync(s => s.TokenHash == hash, ct);
         if (session is null || session.ExpiresAt <= Clock.Now()) return null;
         var user = await db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == session.UserId, ct);
-        return user is null ? null : new SessionUser(user, session);
+        return user is null || user.SuspendedAt is not null ? null : new SessionUser(user, session);
     }
 
     public async Task EndSessionAsync(string token, CancellationToken ct) =>
@@ -680,7 +683,57 @@ public sealed partial class AccountService(ControlDb db, EmailSender email, Admi
     public async Task<OrgDto> SetSsoAsync(SessionUser who, string orgId, string? issuer, string? clientId, string? protectedSecret,
         IReadOnlyList<string>? domains, bool enforced, string? defaultRole, CancellationToken ct)
     {
-        var (org, role) = await RequireMemberAsync(who, orgId, manage: true, ct);
+        var (tracked, clean, role) = await PrepareSsoAsync(who, orgId, domains, enforced, defaultRole, ct);
+        var switched = tracked.SsoProtocol == SamlService.Protocol;
+        tracked.SsoProtocol = null;
+        tracked.SamlEntityId = tracked.SamlSsoUrl = tracked.SamlCertificates = tracked.SamlMetadataUrl = null;
+        tracked.SsoIssuer = issuer!.Trim().TrimEnd('/');
+        tracked.SsoClientId = clientId!.Trim();
+        if (protectedSecret is not null) tracked.SsoClientSecretProtected = protectedSecret;
+        Services.OrgAudit.Add(db, orgId, who.User.Id, who.User.Name, "sso.updated", tracked.SsoIssuer,
+            $"{(switched ? "switched from SAML to OpenID Connect; " : "")}domains {string.Join(", ", clean)}{(enforced ? "; required for everyone" : "")}{(protectedSecret is not null ? "; new client secret" : "")}");
+        await db.SaveChangesAsync(ct);
+        return OrgDto.From(tracked, role);
+    }
+
+    /// <summary>
+    /// Sets up SAML: the provider's entity id, sign-in URL and signing certificates, from its metadata. With no new
+    /// metadata, the provider already set up is kept (to change domains or the default role only).
+    /// </summary>
+    public async Task<OrgDto> SetSamlAsync(SessionUser who, string orgId, SamlService.IdpSettings? idp, string? metadataUrl,
+        IReadOnlyList<string>? domains, bool enforced, string? defaultRole, CancellationToken ct)
+    {
+        var (tracked, clean, role) = await PrepareSsoAsync(who, orgId, domains, enforced, defaultRole, ct);
+        var wasSaml = tracked.SsoProtocol == SamlService.Protocol && tracked.SamlEntityId is not null;
+        if (idp is null && !wasSaml) throw new ApiError(422, "invalid", "Paste your identity provider's SAML metadata, or give its metadata URL.");
+
+        var detail = new List<string> { !wasSaml && tracked.SsoIssuer is not null ? "switched from OpenID Connect to SAML" : "SAML" };
+        if (idp is not null)
+        {
+            if (wasSaml && tracked.SamlEntityId != idp.EntityId) detail.Add($"provider was {tracked.SamlEntityId}");
+            var certs = SamlService.StoreCertificates(idp);
+            if (certs != tracked.SamlCertificates)
+                detail.Add($"signing certificate{(idp.Certificates.Count == 1 ? "" : "s")} {string.Join(", ", idp.Certificates.Select(SamlService.Fingerprint))}");
+            tracked.SamlEntityId = idp.EntityId;
+            tracked.SamlSsoUrl = idp.SsoUrl;
+            tracked.SamlCertificates = certs;
+            tracked.SamlMetadataUrl = metadataUrl;
+        }
+
+        tracked.SsoProtocol = SamlService.Protocol;
+        tracked.SsoIssuer = tracked.SsoClientId = tracked.SsoClientSecretProtected = null;
+        detail.Add($"domains {string.Join(", ", clean)}");
+        if (enforced) detail.Add("required for everyone");
+        Services.OrgAudit.Add(db, orgId, who.User.Id, who.User.Name, "sso.updated", tracked.SamlEntityId, string.Join("; ", detail));
+        await db.SaveChangesAsync(ct);
+        return OrgDto.From(tracked, role);
+    }
+
+    /// <summary>What both kinds of single sign-on share: owners only, the domains, the default role and enforcement.</summary>
+    private async Task<(Organization Tracked, List<string> Domains, string Role)> PrepareSsoAsync(SessionUser who, string orgId,
+        IReadOnlyList<string>? domains, bool enforced, string? defaultRole, CancellationToken ct)
+    {
+        var (_, role) = await RequireMemberAsync(who, orgId, manage: true, ct);
         if (role != OrgRoles.Owner) throw new ApiError(403, "forbidden", "Only an owner can change single sign-on.");
 
         var clean = (domains ?? []).Select(d => d.Trim().TrimStart('@').ToLowerInvariant()).Where(d => d.Length > 0).Distinct().ToList();
@@ -701,18 +754,12 @@ public sealed partial class AccountService(ControlDb db, EmailSender email, Admi
             throw new ApiError(422, "invalid", "Before enforcing SSO, sign in with an address on one of its domains, so you cannot lock yourself out.");
 
         var tracked = await db.Organizations.SingleAsync(o => o.Id == orgId, ct);
-        tracked.SsoIssuer = issuer!.Trim().TrimEnd('/');
-        tracked.SsoClientId = clientId!.Trim();
-        if (protectedSecret is not null) tracked.SsoClientSecretProtected = protectedSecret;
         tracked.SsoDomains = string.Join(',', clean);
         tracked.SsoDomainToken ??= Keys.New()[..32].Replace("_", "x").Replace("-", "y");
         tracked.SsoVerifiedDomains = string.Join(',', OrgDto.Domains(tracked.SsoVerifiedDomains).Where(clean.Contains));
         tracked.SsoEnforced = enforced;
         tracked.SsoDefaultRole = defaultRole;
-        Services.OrgAudit.Add(db, orgId, who.User.Id, who.User.Name, "sso.updated", tracked.SsoIssuer,
-            $"domains {string.Join(", ", clean)}{(enforced ? "; required for everyone" : "")}{(protectedSecret is not null ? "; new client secret" : "")}");
-        await db.SaveChangesAsync(ct);
-        return OrgDto.From(tracked, role);
+        return (tracked, clean, role);
     }
 
     /// <summary>
@@ -757,6 +804,7 @@ public sealed partial class AccountService(ControlDb db, EmailSender email, Admi
         if (role != OrgRoles.Owner) throw new ApiError(403, "forbidden", "Only an owner can change single sign-on.");
         var org = await db.Organizations.SingleAsync(o => o.Id == orgId, ct);
         org.SsoIssuer = org.SsoClientId = org.SsoClientSecretProtected = org.SsoDomains = org.SsoVerifiedDomains = null;
+        org.SsoProtocol = org.SamlEntityId = org.SamlSsoUrl = org.SamlCertificates = org.SamlMetadataUrl = null;
         org.SsoEnforced = false;
         Services.OrgAudit.Add(db, orgId, who.User.Id, who.User.Name, "sso.cleared");
         await db.SaveChangesAsync(ct);

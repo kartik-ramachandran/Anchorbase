@@ -22,6 +22,7 @@ public sealed class AnchorDb(DbContextOptions<AnchorDb> options) : DbContext(opt
     public DbSet<AppUser> AppUsers => Set<AppUser>();
     public DbSet<AppIdentity> AppIdentities => Set<AppIdentity>();
     public DbSet<AppToken> AppTokens => Set<AppToken>();
+    public DbSet<AppPhoneCode> AppPhoneCodes => Set<AppPhoneCode>();
     public DbSet<RecordRow> Records => Set<RecordRow>();
     public DbSet<ApiKey> ApiKeys => Set<ApiKey>();
     public DbSet<Proposal> Proposals => Set<Proposal>();
@@ -31,6 +32,8 @@ public sealed class AnchorDb(DbContextOptions<AnchorDb> options) : DbContext(opt
     public DbSet<Handoff> Handoffs => Set<Handoff>();
     public DbSet<Bucket> Buckets => Set<Bucket>();
     public DbSet<StoredFile> Files => Set<StoredFile>();
+    public DbSet<Storage.ResumableUpload> ResumableUploads => Set<Storage.ResumableUpload>();
+    public DbSet<Storage.ResumableUploadPart> ResumableUploadParts => Set<Storage.ResumableUploadPart>();
     public DbSet<Webhook> Webhooks => Set<Webhook>();
     public DbSet<WebhookDelivery> WebhookDeliveries => Set<WebhookDelivery>();
     public DbSet<GoldView> GoldViews => Set<GoldView>();
@@ -48,6 +51,7 @@ public sealed class AnchorDb(DbContextOptions<AnchorDb> options) : DbContext(opt
     public DbSet<ProposalComment> ProposalComments => Set<ProposalComment>();
     public DbSet<ProjectGovernance> Governance => Set<ProjectGovernance>();
     public DbSet<AccessLogEntry> AccessLog => Set<AccessLogEntry>();
+    public DbSet<AgentSqlRole> AgentSqlRoles => Set<AgentSqlRole>();
     public DbSet<AuditAnchor> AuditAnchors => Set<AuditAnchor>();
     public DbSet<AuditSink> AuditSinks => Set<AuditSink>();
     public DbSet<IdempotencyRecord> Idempotency => Set<IdempotencyRecord>();
@@ -125,6 +129,7 @@ public sealed class AnchorDb(DbContextOptions<AnchorDb> options) : DbContext(opt
         });
         b.Entity<ProjectGovernance>(e => e.HasKey(x => x.ProjectId));
         b.Entity<AuditAnchor>(e => e.HasKey(x => new { x.ProjectId, x.Seq }));
+        b.Entity<AgentSqlRole>(e => e.HasKey(x => new { x.ProjectId, x.KeyId }));
         b.Entity<AuditSink>(e => { e.HasKey(x => x.Id); e.HasIndex(x => x.OwnerId); });
         b.Entity<ProjectBranch>(e => e.HasKey(x => new { x.ParentId, x.BranchId }));
         b.Entity<DatabaseServer>(e => e.HasKey(x => x.Name));
@@ -139,6 +144,12 @@ public sealed class AnchorDb(DbContextOptions<AnchorDb> options) : DbContext(opt
         });
         b.Entity<Proposal>().HasIndex(x => new { x.ProjectId, x.ChangeSetId });
         b.Entity<StoredFile>(e => e.HasKey(x => new { x.ProjectId, x.Bucket, x.Path }));
+        b.Entity<Storage.ResumableUpload>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.HasIndex(x => new { x.ProjectId, x.ExpiresAt });
+        });
+        b.Entity<Storage.ResumableUploadPart>(e => e.HasKey(x => new { x.UploadId, x.Offset }));
 
         b.Entity<Webhook>(e =>
         {
@@ -165,6 +176,7 @@ public sealed class AnchorDb(DbContextOptions<AnchorDb> options) : DbContext(opt
         {
             e.HasKey(x => x.Id);
             e.HasIndex(x => new { x.ProjectId, x.Email }).IsUnique();
+            e.HasIndex(x => new { x.ProjectId, x.Phone }).IsUnique();
         });
         b.Entity<AppIdentity>(e =>
         {
@@ -175,6 +187,13 @@ public sealed class AnchorDb(DbContextOptions<AnchorDb> options) : DbContext(opt
         {
             e.HasKey(x => x.Hash);
             e.HasIndex(x => new { x.ProjectId, x.UserId, x.Kind });
+        });
+        b.Entity<AppPhoneCode>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.HasIndex(x => new { x.ProjectId, x.Phone, x.CreatedAt });
+            e.HasIndex(x => new { x.ProjectId, x.IpHash, x.CreatedAt });
+            e.HasIndex(x => new { x.ProjectId, x.CreatedAt });
         });
 
         b.Entity<FunctionDef>(e =>

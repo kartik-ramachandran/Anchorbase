@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Anchorbase.Api.Data;
 using Anchorbase.Api.Domain;
@@ -22,7 +23,9 @@ public sealed record BucketDto(string Name, bool Public, long MaxBytes, IReadOnl
         b.CreatedAt, files, bytes);
 }
 
-public sealed record FileDto(string Bucket, string Path, long Size, string ContentType, string Sha256, long Version, DateTime UpdatedAt, string UpdatedBy)
+/// <summary>A file, or (with <see cref="Proposal"/>) an upload or delete waiting for a person's approval.</summary>
+public sealed record FileDto(string Bucket, string Path, long Size, string ContentType, string Sha256, long Version, DateTime UpdatedAt, string UpdatedBy,
+    Services.ProposalDto? Proposal = null)
 {
     public static FileDto From(StoredFile f) => new(f.Bucket, f.Path, f.Size, f.ContentType, f.Sha256, f.Version, f.UpdatedAt, f.UpdatedBy);
 }
@@ -117,8 +120,53 @@ public sealed partial class StorageService(AnchorDb db, ProjectWriter writer, IO
         return (await q.OrderBy(f => f.Path).Take(1000).ToListAsync(ct)).Select(FileDto.From).ToList();
     }
 
+    /// <summary>
+    /// Uploads a file in one request. <paramref name="upsert"/> false refuses to replace a file that is already there.
+    /// </summary>
     public async Task<FileDto> UploadAsync(
-        Principal principal, string projectId, string bucket, string path, string? contentType, Stream body, CancellationToken ct)
+        Principal principal, string projectId, string bucket, string path, string? contentType, Stream body, CancellationToken ct,
+        bool upsert = true, string? reason = null)
+    {
+        var target = await CheckUploadAsync(principal, projectId, bucket, path, contentType, size: null, upsert, ct);
+
+        // Stream to a new blob, hashing as we go, and refuse it the moment it passes the bucket's limit.
+        var blobName = Guid.NewGuid().ToString("N");
+        var blobKey = BlobKey(projectId, blobName);
+        long size;
+        string sha;
+        await using (var hashing = new HashingStream(body, target.Bucket.MaxBytes, () => TooLarge(target.Bucket)))
+        {
+            try
+            {
+                await blobs.WriteAsync(blobKey, hashing, target.ContentType, ct);
+            }
+            catch (Exception e)
+            {
+                await blobs.DeleteAsync(blobKey, CancellationToken.None);
+                if (e is not ApiError && hashing.BytesRead > target.Bucket.MaxBytes) throw TooLarge(target.Bucket); // The store wrapped our refusal.
+                throw;
+            }
+
+            size = hashing.BytesRead;
+            sha = hashing.Sha256;
+        }
+
+        return await CommitAsync(principal, projectId, target, new StoredBlob(blobName, size, sha), upsert, cacheControl: null, detail: null, ct, reason);
+    }
+
+    /// <summary>Where an upload may go and as what, once every rule for it has passed.</summary>
+    public sealed record UploadTarget(Bucket Bucket, string Path, string ContentType);
+
+    /// <summary>A blob already written to the store, waiting to become a file's content.</summary>
+    public sealed record StoredBlob(string Name, long Size, string Sha256);
+
+    /// <summary>
+    /// The rules every upload meets before any bytes are kept: the key's grant on the bucket (and no approval needed),
+    /// an app user's own folder, the bucket's types and size limit, and, when the size is known, the storage quota. With
+    /// <paramref name="upsert"/> false, a file already at the path is refused.
+    /// </summary>
+    public async Task<UploadTarget> CheckUploadAsync(
+        Principal principal, string projectId, string bucket, string path, string? contentType, long? size, bool upsert, CancellationToken ct)
     {
         path = CheckPath(path);
         var b = await RequireBucketAsync(projectId, bucket, ct);
@@ -127,38 +175,50 @@ public sealed partial class StorageService(AnchorDb db, ProjectWriter writer, IO
             throw new ApiError(403, "forbidden", $"This key may not upload to '{bucket}'. It needs a write grant on '{grant}'.");
         if (Auth.AppRules.OwnFolder(principal, bucket, writing: true) is { } own && !path.StartsWith(own, StringComparison.Ordinal))
             throw new ApiError(403, "forbidden", $"Upload into your own folder: {own}…");
-        if (principal.NeedsApproval(grant))
-            throw new ApiError(403, "approval_not_supported",
-                $"File uploads cannot wait for approval yet. Give this key a grant on '{grant}' with requireApproval false, or upload as the owner.");
 
         contentType = string.IsNullOrWhiteSpace(contentType) ? "application/octet-stream" : contentType.Split(';')[0].Trim().ToLowerInvariant();
         var allowed = BucketDto.From(b).AllowedTypes;
         if (allowed.Count > 0 && !allowed.Any(a => a == contentType || (a.EndsWith("/*") && contentType.StartsWith(a[..^1]))))
             throw new ApiError(415, "type_not_allowed", $"Bucket '{bucket}' accepts {string.Join(", ", allowed)}, not {contentType}.");
+        if (size > b.MaxBytes) throw TooLarge(b);
 
-        // Stream to a new blob, hashing as we go, and refuse it the moment it passes the bucket's limit.
-        var blobName = Guid.NewGuid().ToString("N");
-        var blobKey = BlobKey(projectId, blobName);
-        long size;
-        string sha;
-        ApiError TooLarge() => new(413, "too_large", $"Bucket '{bucket}' takes files up to {b.MaxBytes:N0} bytes.");
-        await using (var hashing = new HashingStream(body, b.MaxBytes, TooLarge))
+        if (!upsert || size is not null)
         {
-            try
-            {
-                await blobs.WriteAsync(blobKey, hashing, contentType, ct);
-            }
-            catch (Exception e)
-            {
-                await blobs.DeleteAsync(blobKey, CancellationToken.None);
-                if (e is not ApiError && hashing.BytesRead > b.MaxBytes) throw TooLarge(); // The store wrapped our refusal.
-                throw;
-            }
-
-            size = hashing.BytesRead;
-            sha = hashing.Sha256;
+            var existing = await db.Files.AsNoTracking().Where(f => f.ProjectId == projectId && f.Bucket == bucket && f.Path == path)
+                .Select(f => (long?)f.Size).FirstOrDefaultAsync(ct);
+            if (!upsert && existing is not null) throw Exists(bucket, path);
+            if (quotas is not null && size is { } n && n > (existing ?? 0))
+                await quotas.CheckStorageAsync(db, projectId, n - (existing ?? 0), ct);
         }
 
+        return new UploadTarget(b, path, contentType);
+    }
+
+    /// <summary>
+    /// Makes a blob already in the store the file's new content, in one audited write: the quota is checked inside it,
+    /// the version goes up, and the old blob and its transformed images are deleted afterwards. On failure the new blob
+    /// is deleted.
+    /// </summary>
+    public async Task<FileDto> CommitAsync(
+        Principal principal, string projectId, UploadTarget target, StoredBlob blob, bool upsert, string? cacheControl, string? detail, CancellationToken ct,
+        string? reason = null)
+    {
+        // An upload that needs approval waits, kept apart, until a person lets it through; nothing is visible before.
+        if (principal.NeedsApproval(GrantName(target.Bucket.Name)))
+            return await HoldAsync(principal, projectId, "upload", target.Bucket.Name, target.Path,
+                new JsonObject
+                {
+                    ["blob"] = blob.Name, ["size"] = blob.Size, ["sha256"] = blob.Sha256, ["contentType"] = target.ContentType,
+                    ["cacheControl"] = cacheControl, ["upsert"] = upsert, ["via"] = detail,
+                }, reason, ct, blob.Name);
+        return await CommitApprovedAsync(principal, projectId, target, blob, upsert, cacheControl, detail, ct);
+    }
+
+    private async Task<FileDto> CommitApprovedAsync(
+        Principal principal, string projectId, UploadTarget target, StoredBlob blob, bool upsert, string? cacheControl, string? detail, CancellationToken ct)
+    {
+        var (bucket, path) = (target.Bucket.Name, target.Path);
+        var grant = GrantName(bucket);
         string? oldBlob = null;
         FileDto saved;
         try
@@ -167,9 +227,10 @@ public sealed partial class StorageService(AnchorDb db, ProjectWriter writer, IO
             {
                 var existing = await scope.Db.Files.SingleOrDefaultAsync(
                     f => f.ProjectId == projectId && f.Bucket == bucket && f.Path == path, ct);
+                if (!upsert && existing is not null) throw Exists(bucket, path);
                 var before = existing is null ? null : Describe(existing);
-                if (quotas is not null && size > (existing?.Size ?? 0))
-                    await quotas.CheckStorageAsync(scope.Db, projectId, size - (existing?.Size ?? 0), ct);
+                if (quotas is not null && blob.Size > (existing?.Size ?? 0))
+                    await quotas.CheckStorageAsync(scope.Db, projectId, blob.Size - (existing?.Size ?? 0), ct);
                 if (existing is null)
                 {
                     existing = new StoredFile { ProjectId = projectId, Bucket = bucket, Path = path };
@@ -177,28 +238,145 @@ public sealed partial class StorageService(AnchorDb db, ProjectWriter writer, IO
                 }
 
                 oldBlob = existing.BlobName is { Length: > 0 } ob ? ob : null;
-                existing.BlobName = blobName;
-                existing.Size = size;
-                existing.ContentType = contentType;
-                existing.Sha256 = sha;
+                existing.BlobName = blob.Name;
+                existing.Size = blob.Size;
+                existing.ContentType = target.ContentType;
+                existing.Sha256 = blob.Sha256;
+                existing.CacheControl = cacheControl;
                 existing.Version += 1;
                 existing.UpdatedAt = Clock.Now();
                 existing.UpdatedBy = principal.Name;
-                scope.Audit(principal.Actor, "file.uploaded", grant, path, before, Describe(existing));
+                scope.Audit(principal.Actor, "file.uploaded", grant, path, before, Describe(existing), detail);
                 return FileDto.From(existing);
             }, ct);
         }
         catch
         {
-            await blobs.DeleteAsync(blobKey, CancellationToken.None);
+            await blobs.DeleteAsync(BlobKey(projectId, blob.Name), CancellationToken.None);
             throw;
         }
 
-        if (oldBlob is not null) await blobs.DeleteAsync(BlobKey(projectId, oldBlob), CancellationToken.None);
+        if (oldBlob is not null) await ForgetBlobAsync(projectId, oldBlob);
         return saved;
     }
 
-    public async Task<FileDto> DeleteFileAsync(Principal principal, string projectId, string bucket, string path, CancellationToken ct)
+    // ---------------------------------------------------------------- Uploads and deletes that wait for approval
+
+    /// <summary>Holds an agent's upload or delete as a proposal, with the new content (if any) kept but not yet a file.</summary>
+    private async Task<FileDto> HoldAsync(
+        Principal who, string projectId, string operation, string bucket, string path, JsonObject data, string? reason, CancellationToken ct, string? blobName = null)
+    {
+        try
+        {
+            var proposal = await writer.WriteAsync(projectId, async scope =>
+            {
+                var gov = await scope.GovernanceAsync(ct);
+                var p = new Proposal
+                {
+                    Id = Ids.New("chg"), ProjectId = projectId, Collection = GrantName(bucket), RecordId = path, Operation = operation,
+                    DataJson = data.ToJsonString(), Reason = string.IsNullOrWhiteSpace(reason) ? null : reason.Trim(),
+                    ProposedBy = who.KeyId, ProposedByName = who.Name, Status = ProposalStatus.Pending, CreatedAt = Clock.Now(), RequiredApprovals = 1,
+                    ExpiresAt = gov is { ProposalLifetimeHours: > 0 } ? Clock.Now().AddHours(gov.ProposalLifetimeHours) : null,
+                };
+                scope.Db.Proposals.Add(p);
+                scope.Audit(who.Actor, "proposal.created", p.Collection, path, after: p.DataJson,
+                    detail: $"{p.Id}: {(operation == "upload" ? "upload" : "delete")} {path}" + (p.Reason is null ? "" : $" ({p.Reason})"));
+                return Services.ProposalDto.From(p);
+            }, ct);
+            var size = data["size"]?.GetValue<long>() ?? 0;
+            return new FileDto(bucket, path, size, data["contentType"]?.GetValue<string>() ?? "", data["sha256"]?.GetValue<string>() ?? "", 0, Clock.Now(), who.Name, proposal);
+        }
+        catch
+        {
+            if (blobName is not null) await blobs.DeleteAsync(BlobKey(projectId, blobName), CancellationToken.None);
+            throw;
+        }
+    }
+
+    /// <summary>A held upload's content, for the person deciding it to look at first.</summary>
+    public async Task<(Stream Content, string ContentType, string Path)> HeldContentAsync(Principal approver, string projectId, string proposalId, CancellationToken ct)
+    {
+        if (!approver.CanApprove) throw new ApiError(403, "forbidden", "Only people who approve changes can open a held upload.");
+        var p = await db.Proposals.AsNoTracking().SingleOrDefaultAsync(x => x.ProjectId == projectId && x.Id == proposalId && x.Operation == "upload", ct)
+                ?? throw new ApiError(404, "not_found", $"No held upload '{proposalId}'.");
+        if (p.Status != ProposalStatus.Pending) throw new ApiError(410, "gone", $"This upload was {p.Status}; its held copy is gone.");
+        var data = Json.Parse(p.DataJson) as JsonObject ?? [];
+        return (await blobs.OpenReadAsync(BlobKey(projectId, data["blob"]!.GetValue<string>()), ct), data["contentType"]?.GetValue<string>() ?? "application/octet-stream", p.RecordId);
+    }
+
+    /// <summary>
+    /// Approves a held upload or delete: the usual checks (not one's own, people only, strong sign-in, not expired), then
+    /// the change as the approver, with the agent named in the log. If it can no longer apply (the bucket went, the
+    /// quota is full) it is marked conflicted, and a held upload's content is deleted.
+    /// </summary>
+    public async Task<Services.ProposalService.Decision> ApproveHeldAsync(Principal approver, string projectId, string proposalId, string? note, CancellationToken ct)
+    {
+        var held = await writer.WriteAsync(projectId, async scope =>
+        {
+            var p = await Services.ProposalService.LoadPendingAsync(scope, proposalId, ct);
+            return await Services.ProposalService.GateAsync(scope, approver, p, note, ct) is { } others ? (p, others) : ((Proposal, string)?)null;
+        }, ct);
+        if (held is not { } h)
+            return new Services.ProposalService.Decision(Services.ProposalDto.From(await db.Proposals.AsNoTracking().SingleAsync(p => p.Id == proposalId, ct)), null);
+
+        var (proposal, others) = h;
+        var data = Json.Parse(proposal.DataJson) as JsonObject ?? [];
+        var bucket = proposal.Collection["bucket:".Length..];
+        var via = $"approved {proposal.Id}, proposed by {proposal.ProposedByName}{others}" + (proposal.Reason is null ? "" : $" ({proposal.Reason})") + (note is null ? "" : $": {note}");
+        string? problem = null;
+        try
+        {
+            if (proposal.Operation == "upload")
+            {
+                var b = await RequireBucketAsync(projectId, bucket, ct);
+                var target = new UploadTarget(b, proposal.RecordId, data["contentType"]?.GetValue<string>() ?? "application/octet-stream");
+                await CommitApprovedAsync(approver, projectId, target,
+                    new StoredBlob(data["blob"]!.GetValue<string>(), data["size"]!.GetValue<long>(), data["sha256"]!.GetValue<string>()),
+                    data["upsert"]?.GetValue<bool>() ?? true, data["cacheControl"]?.GetValue<string>(), via, ct);
+            }
+            else
+            {
+                await DeleteApprovedAsync(approver, projectId, bucket, proposal.RecordId, via, ct);
+            }
+        }
+        catch (ApiError e) when (e.Status is 404 or 409 or 413 or 415 or 403)
+        {
+            problem = e.Message;
+            await ForgetHeldAsync(projectId, proposal);
+        }
+
+        var decided = await writer.WriteAsync(projectId, async scope =>
+        {
+            var p = await Services.ProposalService.LoadPendingAsync(scope, proposalId, ct);
+            Services.ProposalService.Decide(p, approver, problem ?? note);
+            p.Status = problem is null ? ProposalStatus.Applied : ProposalStatus.Conflicted;
+            scope.Audit(approver.Actor, problem is null ? "proposal.approved" : "proposal.conflicted", p.Collection, p.RecordId,
+                detail: $"{p.Id}: {(p.Operation == "upload" ? "upload" : "delete")} {p.RecordId}" + (problem is null ? others : $": {problem}"));
+            return Services.ProposalDto.From(p);
+        }, ct);
+        return new Services.ProposalService.Decision(decided, null);
+    }
+
+    /// <summary>A held upload that will not become a file (rejected, withdrawn, could not apply): its content goes.</summary>
+    public async Task ForgetHeldAsync(string projectId, Proposal p)
+    {
+        if (p.Operation == "upload" && (Json.Parse(p.DataJson) as JsonObject)?["blob"]?.GetValue<string>() is { } blobName)
+            await blobs.DeleteAsync(BlobKey(projectId, blobName), CancellationToken.None);
+    }
+
+    /// <summary>Deletes a file's old blob and the images made from it, best effort.</summary>
+    private async Task ForgetBlobAsync(string projectId, string blobName)
+    {
+        await blobs.DeleteAsync(BlobKey(projectId, blobName), CancellationToken.None);
+        await ImageTransformer.ForgetAsync(blobs, projectId, blobName);
+    }
+
+    private static ApiError TooLarge(Bucket b) => new(413, "too_large", $"Bucket '{b.Name}' takes files up to {b.MaxBytes:N0} bytes.");
+
+    private static ApiError Exists(string bucket, string path) =>
+        new(409, "exists", $"'{path}' is already in '{bucket}'. Send x-upsert: true to replace it.");
+
+    public async Task<FileDto> DeleteFileAsync(Principal principal, string projectId, string bucket, string path, CancellationToken ct, string? reason = null)
     {
         path = CheckPath(path);
         await RequireBucketAsync(projectId, bucket, ct);
@@ -208,8 +386,18 @@ public sealed partial class StorageService(AnchorDb db, ProjectWriter writer, IO
         if (Auth.AppRules.OwnFolder(principal, bucket, writing: true) is { } own && !path.StartsWith(own, StringComparison.Ordinal))
             throw new ApiError(404, "not_found", $"No file '{path}' in '{bucket}'.");
         if (principal.NeedsApproval(grant))
-            throw new ApiError(403, "approval_not_supported", "File deletes cannot wait for approval yet.");
+        {
+            if (!await db.Files.AnyAsync(f => f.ProjectId == projectId && f.Bucket == bucket && f.Path == path, ct))
+                throw new ApiError(404, "not_found", $"No file '{path}' in '{bucket}'.");
+            return await HoldAsync(principal, projectId, "delete_file", bucket, path, [], reason, ct);
+        }
 
+        return await DeleteApprovedAsync(principal, projectId, bucket, path, null, ct);
+    }
+
+    private async Task<FileDto> DeleteApprovedAsync(Principal principal, string projectId, string bucket, string path, string? detail, CancellationToken ct)
+    {
+        var grant = GrantName(bucket);
         string? blob = null;
         var deleted = await writer.WriteAsync(projectId, async scope =>
         {
@@ -217,15 +405,20 @@ public sealed partial class StorageService(AnchorDb db, ProjectWriter writer, IO
                     ?? throw new ApiError(404, "not_found", $"No file '{path}' in '{bucket}'.");
             blob = f.BlobName;
             scope.Db.Files.Remove(f);
-            scope.Audit(principal.Actor, "file.deleted", grant, path, before: Describe(f));
+            scope.Audit(principal.Actor, "file.deleted", grant, path, before: Describe(f), detail: detail);
             return FileDto.From(f);
         }, ct);
-        if (blob is not null) await blobs.DeleteAsync(BlobKey(projectId, blob), CancellationToken.None);
+        if (blob is not null) await ForgetBlobAsync(projectId, blob);
         return deleted;
     }
 
-    /// <summary>Opens a file for download, checking the key (or the bucket being public).</summary>
-    public async Task<(StoredFile File, Stream Content)> OpenAsync(
+    public Task<Stream> OpenBlobAsync(StoredFile f, CancellationToken ct) => blobs.OpenReadAsync(BlobKey(f.ProjectId, f.BlobName), ct);
+
+    /// <summary>
+    /// A file someone may download, checking the key (or the bucket being public). <paramref name="trusted"/>: the caller
+    /// has already checked (a signed link).
+    /// </summary>
+    public async Task<StoredFile> FindAsync(
         Principal? principal, string projectId, string bucket, string path, bool trusted, CancellationToken ct)
     {
         path = CheckPath(path);
@@ -234,10 +427,8 @@ public sealed partial class StorageService(AnchorDb db, ProjectWriter writer, IO
             throw new ApiError(403, "forbidden", $"This key may not read bucket '{bucket}'.");
         if (!trusted && !b.Public && principal is not null && Auth.AppRules.OwnFolder(principal, bucket, writing: false) is { } own && !path.StartsWith(own, StringComparison.Ordinal))
             throw new ApiError(404, "not_found", $"No file '{path}' in '{bucket}'.");
-        var f = await db.Files.AsNoTracking().SingleOrDefaultAsync(x => x.ProjectId == projectId && x.Bucket == bucket && x.Path == path, ct)
-                ?? throw new ApiError(404, "not_found", $"No file '{path}' in '{bucket}'.");
-        var stream = await blobs.OpenReadAsync(BlobKey(projectId, f.BlobName), ct);
-        return (f, stream);
+        return await db.Files.AsNoTracking().SingleOrDefaultAsync(x => x.ProjectId == projectId && x.Bucket == bucket && x.Path == path, ct)
+               ?? throw new ApiError(404, "not_found", $"No file '{path}' in '{bucket}'.");
     }
 
     // ---------------------------------------------------------------- Signed links

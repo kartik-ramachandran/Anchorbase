@@ -34,13 +34,14 @@ public sealed class RegionClient(IHttpClientFactory httpFactory, IOptions<Anchor
                ?? throw new ApiError(422, "unknown_region", $"No region '{region}'. Known regions: {string.Join(", ", options.Value.Regions.Keys)}.");
     }
 
-    public async Task<JsonNode> SendAsync(string region, HttpMethod method, string path, object? body, CancellationToken ct, TimeSpan? timeout = null)
+    public async Task<JsonNode> SendAsync(string region, HttpMethod method, string path, object? body, CancellationToken ct, TimeSpan? timeout = null, HttpContent? content = null)
     {
         var url = EndpointOf(region) + path;
         using var request = new HttpRequestMessage(method, url);
         request.Headers.Add(KeyHeader, options.Value.InterRegionKey);
         request.Headers.Add(FromHeader, options.Value.Region);
-        if (body is not null) request.Content = JsonContent.Create(body, options: Json.Web);
+        if (content is not null) request.Content = content;
+        else if (body is not null) request.Content = JsonContent.Create(body, options: Json.Web);
 
         var client = httpFactory.CreateClient(HttpClientName);
         client.Timeout = timeout ?? TimeSpan.FromSeconds(30);

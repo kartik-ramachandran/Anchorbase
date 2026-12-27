@@ -297,6 +297,13 @@ public static class Api
             return Results.Ok(decision.Proposal);
         });
 
+        // The agent that proposed a change takes it back before anyone decides it.
+        p.MapPost("/proposals/{proposalId}/withdraw", async (string projectId, string proposalId, HttpContext http, AnchorDb db, IOptions<AnchorOptions> opt, ProposalService proposals, CancellationToken ct) =>
+        {
+            var a = await Access.ForProjectAsync(http, db, opt.Value, projectId);
+            return Results.Ok((await proposals.WithdrawAsync(a.Principal, projectId, proposalId, ct)).Proposal);
+        });
+
         // ---- Audit ----
         p.MapGet("/audit", async (string projectId, long? after, int? limit, HttpContext http, AnchorDb db, IOptions<AnchorOptions> opt, CancellationToken ct) =>
         {

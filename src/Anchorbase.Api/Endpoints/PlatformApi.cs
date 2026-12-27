@@ -21,7 +21,8 @@ public static class PlatformApi
     public sealed record NoteBody(string? Note);
     public sealed record BroadcastBody(string Channel, string Event, JsonElement? Payload);
     public sealed record CreateBucketBody(string Name, bool? Public, long? MaxBytes, List<string>? AllowedTypes);
-    public sealed record SignBody(string Path, int? ExpiresIn);
+    public sealed record SignBody(string Path, int? ExpiresIn, TransformBody? Transform);
+    public sealed record TransformBody(int? Width, int? Height, string? Resize, int? Quality, string? Format);
     public sealed record CreateWebhookBody(string Url, List<string>? Collections);
     public sealed record ImportBody(Import.ImportSource Source, List<string>? Tables, Dictionary<string, string>? Rename);
 
@@ -190,27 +191,47 @@ public static class PlatformApi
         p.MapPut("/buckets/{bucket}/files/{**path}", async (string projectId, string bucket, string path, HttpContext http, StorageService storage, CancellationToken ct) =>
         {
             var a = await Access(http, projectId);
-            var file = await storage.UploadAsync(a.Principal, projectId, bucket, path, http.Request.ContentType, http.Request.Body, ct);
+            var upsert = !string.Equals(http.Request.Headers["x-upsert"].ToString(), "false", StringComparison.OrdinalIgnoreCase);
+            var reason = http.Request.Headers["x-reason"].ToString();
+            var file = await storage.UploadAsync(a.Principal, projectId, bucket, path, http.Request.ContentType, http.Request.Body, ct, upsert, reason);
+            // An upload that needs approval is held: 202, and the proposal a person decides.
+            if (file.Proposal is { } held) return Results.Json(new { status = "pending", proposal = held, file = file with { Proposal = null } }, statusCode: 202);
             return Results.Json(file, statusCode: file.Version == 1 ? 201 : 200);
         }).DisableAntiforgery();
 
         p.MapGet("/buckets/{bucket}/files/{**path}", async (string projectId, string bucket, string path, HttpContext http, StorageService storage, CancellationToken ct) =>
         {
             var a = await Access(http, projectId);
-            var (file, stream) = await storage.OpenAsync(a.Principal, projectId, bucket, path, trusted: false, ct);
-            return Serve(http, file, stream);
+            var file = await storage.FindAsync(a.Principal, projectId, bucket, path, trusted: false, ct);
+            return await DownloadAsync(http, storage, file, ct);
         });
 
         p.MapDelete("/buckets/{bucket}/files/{**path}", async (string projectId, string bucket, string path, HttpContext http, StorageService storage, CancellationToken ct) =>
         {
             var a = await Access(http, projectId);
-            return Results.Ok(await storage.DeleteFileAsync(a.Principal, projectId, bucket, path, ct));
+            var deleted = await storage.DeleteFileAsync(a.Principal, projectId, bucket, path, ct, http.Request.Headers["x-reason"].ToString());
+            if (deleted.Proposal is { } held) return Results.Json(new { status = "pending", proposal = held }, statusCode: 202);
+            return Results.Ok(deleted);
         });
 
-        p.MapPost("/buckets/{bucket}/sign", async (string projectId, string bucket, SignBody body, HttpContext http, StorageService storage, IOptions<AnchorOptions> opt, CancellationToken ct) =>
+        // A held upload's content, for the person deciding it.
+        p.MapGet("/proposals/{proposalId}/file", async (string projectId, string proposalId, HttpContext http, StorageService storage, CancellationToken ct) =>
         {
             var a = await Access(http, projectId);
+            var (content, type, path) = await storage.HeldContentAsync(a.Principal, projectId, proposalId, ct);
+            http.Response.Headers["X-Content-Type-Options"] = "nosniff";
+            // Shown as a download, never run in the page: it has not been approved yet.
+            return Results.Stream(content, type.StartsWith("image/", StringComparison.Ordinal) && type != "image/svg+xml" ? type : "application/octet-stream",
+                fileDownloadName: type.StartsWith("image/", StringComparison.Ordinal) && type != "image/svg+xml" ? null : Path.GetFileName(path));
+        });
+
+        p.MapPost("/buckets/{bucket}/sign", async (string projectId, string bucket, SignBody body, HttpContext http, StorageService storage, ImageTransformer images, IOptions<AnchorOptions> opt, CancellationToken ct) =>
+        {
+            var a = await Access(http, projectId);
+            // With a transformation, the link is to the resized image (the signature covers the file, not the size).
+            var transform = body.Transform is { } t ? ImageTransform.From(t.Width, t.Height, t.Resize, t.Quality, t.Format, images.MaxDimension) : null;
             var (url, expiresAt) = await storage.SignAsync(a.Principal, projectId, bucket, body.Path, body.ExpiresIn ?? 3600, ct);
+            if (transform is not null) url = url.Replace("/storage/v1/signed/", "/storage/v1/render/image/signed/", StringComparison.Ordinal) + "&" + transform.Query();
             return Results.Ok(new { url = A2aServer.BaseUrl(http, opt.Value) + url, path = url, expiresAt });
         });
 
@@ -218,8 +239,8 @@ public static class PlatformApi
         app.MapGet("/storage/v1/public/{projectId}/{bucket}/{**path}", async (string projectId, string bucket, string path, HttpContext http, AnchorDb db, IOptions<AnchorOptions> opt, StorageService storage, CancellationToken ct) =>
         {
             await Regions.Residency.RequireHereAsync(http.RequestServices, db, opt.Value, projectId, ct, "No such file.");
-            var (file, stream) = await storage.OpenAsync(null, projectId, bucket, path, trusted: false, ct);
-            return Serve(http, file, stream);
+            var file = await storage.FindAsync(null, projectId, bucket, path, trusted: false, ct);
+            return await DownloadAsync(http, storage, file, ct);
         });
 
         app.MapGet("/storage/v1/signed/{projectId}/{bucket}/{**path}", async (string projectId, string bucket, string path, long exp, string sig, HttpContext http, AnchorDb db, IOptions<AnchorOptions> opt, StorageService storage, CancellationToken ct) =>
@@ -228,9 +249,12 @@ public static class PlatformApi
             var clean = StorageService.CheckPath(path);
             if (!storage.VerifySignature(projectId, bucket, clean, exp, sig))
                 throw new ApiError(403, "invalid_signature", "This link is invalid or has expired.");
-            var (file, stream) = await storage.OpenAsync(null, projectId, bucket, clean, trusted: true, ct);
-            return Serve(http, file, stream);
+            var file = await storage.FindAsync(null, projectId, bucket, clean, trusted: true, ct);
+            return await DownloadAsync(http, storage, file, ct);
         });
+
+        // Resumable uploads (tus) and transformed images.
+        app.MapStorageUploads();
 
         // ---------------------------------------------------------------- Import
 
@@ -285,9 +309,17 @@ public static class PlatformApi
         });
     }
 
+    /// <summary>A file as stored, or resized and converted when the query asks (width, height, resize, quality, format).</summary>
+    private static async Task<IResult> DownloadAsync(HttpContext http, StorageService storage, StoredFile file, CancellationToken ct)
+    {
+        if (ImageTransform.Requested(http.Request.Query)) return await StorageUploadApi.RenderAsync(http, file, ct);
+        return Serve(http, file, await storage.OpenBlobAsync(file, ct));
+    }
+
     private static IResult Serve(HttpContext http, StoredFile file, Stream stream)
     {
         http.Response.Headers.ETag = $"\"{file.Sha256}\"";
+        if (file.CacheControl is { } cache) http.Response.Headers.CacheControl = cache;
         http.Response.Headers["X-Content-Type-Options"] = "nosniff";
         // Never let an uploaded HTML or SVG file run as a page on this origin.
         http.Response.Headers.ContentSecurityPolicy = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox";

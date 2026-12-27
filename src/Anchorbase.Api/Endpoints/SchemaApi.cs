@@ -97,6 +97,13 @@ public static class SchemaApi
             return Results.Ok(await schema.RenameProjectAsync(a.Principal, projectId, change.Name, ct));
         });
 
+        // An agent asking for a change to the tables. Nothing changes until a project admin approves it (202).
+        p.MapPost("/schema/proposals", async (string projectId, SchemaProposalBody body, HttpContext http, AnchorDb db, IOptions<AnchorOptions> opt, SchemaProposals proposals, CancellationToken ct) =>
+        {
+            var a = await Security.Access.ForProjectAsync(http, db, opt.Value, projectId);
+            return Results.Json(new { status = "pending", proposal = await proposals.ProposeAsync(a.Principal, projectId, body, ct) }, statusCode: 202);
+        });
+
         p.MapDelete("", async (string projectId, string? confirm, HttpContext http, Regions.RegionMover projects, CancellationToken ct) =>
         {
             var a = await Owner(http, projectId);

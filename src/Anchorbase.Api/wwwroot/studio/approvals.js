@@ -1,4 +1,4 @@
-import { P, ago, api, btn, empty, enc, fmtTime, fmtValue, h, icon, loading, pageHead, pill, plural, seg, shortId, state, toast } from './core.js';
+import { P, ago, api, authHeaders, btn, empty, enc, fmtBytes, fmtTime, fmtValue, h, icon, loading, pageHead, pill, plural, seg, shortId, state, toast } from './core.js';
 import { page, refreshCount, show } from './projects.js';
 
 // ---------------------------------------------------------------- Approvals
@@ -35,7 +35,7 @@ export async function viewApprovals(main, current) {
 
   // The rows as they are now, once each, so every card can show "now" against "proposed".
   const rows = new Map();
-  await Promise.all([...new Set(proposals.filter((p) => p.status === 'pending' && !['create', 'publish', 'enqueue'].includes(p.operation))
+  await Promise.all([...new Set(proposals.filter((p) => p.status === 'pending' && !['create', 'publish', 'enqueue'].includes(p.operation) && !p.operation.startsWith('schema.') && !['upload', 'delete_file'].includes(p.operation))
     .map((p) => `${p.collection}\u0000${p.recordId}`))].map(async (k) => {
     const [collection, id] = k.split('\u0000');
     const r = await api('GET', P(`/collections/${enc(collection)}/records/${enc(id)}`));
@@ -196,6 +196,8 @@ const verbOf = (p) => ({ create: 'Insert into', update: 'Update', delete: 'Delet
 
 export function proposalCard(p, currentRecord = null, selection = new Map(), bar = null) {
   if (p.operation === 'publish') return publishCard(p);
+  if (p.operation.startsWith('schema.')) return schemaCard(p);
+  if (p.operation === 'upload' || p.operation === 'delete_file') return fileCard(p);
 
   const editable = p.status === 'pending' && p.operation !== 'delete' && p.data && Object.keys(p.data).length > 0;
   const edits = {};
@@ -330,6 +332,95 @@ export function publishCard(p) {
   } else {
     card.append(h('div', { class: 'decided' },
       `${p.status === 'rejected' ? 'Rejected' : p.status === 'applied' ? 'Published' : 'Could not publish'} by ${p.decidedBy || '—'}, ${fmtTime(p.decidedAt)}`,
+      p.decisionNote ? h('div', null, `“${p.decisionNote}”`) : null));
+  }
+
+  return card;
+}
+
+/** A change to the tables an agent asked for: what it would do, in words and as the definition. Only project admins approve. */
+export function schemaCard(p) {
+  const op = p.operation.slice('schema.'.length);
+  const d = p.data || {};
+  const title = {
+    create_table: `New table ${p.collection}`,
+    add_field: `Add ${p.recordId} to ${p.collection}`,
+    change_field: `Change ${p.collection}.${p.recordId}`,
+    drop_field: `Drop ${p.collection}.${p.recordId}`,
+    create_index: `Index ${p.collection} on ${p.recordId.split(',').join(', ')}`,
+  }[op] || p.operation;
+  const fieldLine = (f) => `${f.name}: ${f.type}${f.required ? ', required' : ''}${f.references ? `, refers to ${f.references}` : ''}${f.values ? ` (${f.values.join(' | ')})` : ''}`;
+  const detail = op === 'create_table'
+    ? h('div', { class: 'stack' }, d.description ? h('p', { class: 'hint' }, d.description) : null, h('ul', { class: 'schema-fields' }, (d.fields || []).map((f) => h('li', { class: 'mono' }, fieldLine(f)))))
+    : op === 'add_field' ? h('p', { class: 'mono' }, fieldLine(d.field || {}))
+      : op === 'change_field' ? h('pre', { class: 'json' }, JSON.stringify(d.change || {}, null, 2))
+        : op === 'drop_field' ? h('p', { class: 'warn-text' }, `Every row loses its ${p.recordId} value. Undo puts the field back, not the values.`)
+          : h('p', { class: 'hint' }, d.unique ? 'Unique: no two rows may share these values.' : 'Makes filters on these fields fast.');
+  const card = h('article', { class: 'card proposal', tabindex: '0' },
+    h('div', { class: 'proposal-head' },
+      icon('table', 16),
+      h('span', { class: 'proposal-title' }, title),
+      pill('table change', 'neutral'), pill(p.status)),
+    h('div', { class: 'proposal-meta' },
+      'Proposed by ', h('strong', null, p.proposedByName), ' · ', h('span', { title: fmtTime(p.createdAt) }, ago(p.createdAt))),
+    p.reason ? h('p', { class: 'reason' }, p.reason) : null,
+    detail);
+  if (p.status === 'pending') {
+    card.append(decisionActions(`/proposals/${enc(p.id)}`, (action, res) => {
+      if (action === 'approve' && res.ok) return `${title}: done.`;
+      if (action === 'approve' && res.status === 409) return `Not applied: ${res.data?.proposal?.decisionNote || res.data?.message || 'it no longer fits the table.'}`;
+      if (action === 'approve' && res.status === 403) return res.data?.message || 'Only a project admin can approve a change to the tables.';
+      return null;
+    }));
+  } else {
+    card.append(h('div', { class: 'decided' },
+      `${p.status === 'rejected' ? 'Rejected' : p.status === 'applied' ? 'Applied' : 'Could not apply'} by ${p.decidedBy || '—'}, ${fmtTime(p.decidedAt)}`,
+      p.decisionNote ? h('div', null, `“${p.decisionNote}”`) : null));
+  }
+
+  return card;
+}
+
+/** A file an agent asked to upload or delete: what it is, a look at it first, then the decision. */
+export function fileCard(p) {
+  const bucket = p.collection.replace(/^bucket:/, '');
+  const upload = p.operation === 'upload';
+  const d = p.data || {};
+  const look = h('div', { class: 'row-gap' });
+  if (upload && p.status === 'pending') {
+    look.append(btn('Look at it first', {
+      small: true, icon: 'eye',
+      onclick: async (e) => {
+        e.currentTarget.disabled = true;
+        const r = await fetch(P(`/proposals/${enc(p.id)}/file`), { headers: authHeaders() });
+        if (!r.ok) { toast('Could not open it.'); return; }
+        const blob = await r.blob();
+        const url = URL.createObjectURL(blob);
+        // Images are shown here; anything else is saved, never opened as a page.
+        if ((d.contentType || '').startsWith('image/') && d.contentType !== 'image/svg+xml') look.append(h('img', { class: 'held-preview', src: url, alt: `The image ${p.recordId}` }));
+        else { const a = h('a', { href: url, download: p.recordId.split('/').pop() }); document.body.append(a); a.click(); a.remove(); }
+      },
+    }));
+  }
+  const card = h('article', { class: 'card proposal', tabindex: '0' },
+    h('div', { class: 'proposal-head' },
+      icon(upload ? 'upload-simple' : 'trash', 16),
+      h('span', { class: 'proposal-title' }, `${upload ? 'Upload to' : 'Delete from'} ${bucket}: ${p.recordId}`),
+      pill('file', 'neutral'), pill(p.status)),
+    h('div', { class: 'proposal-meta' },
+      'Proposed by ', h('strong', null, p.proposedByName), ' · ', h('span', { title: fmtTime(p.createdAt) }, ago(p.createdAt))),
+    p.reason ? h('p', { class: 'reason' }, p.reason) : null,
+    upload ? h('p', { class: 'hint mono' }, `${d.contentType || 'file'} · ${fmtBytes(d.size || 0)} · SHA-256 ${(d.sha256 || '').slice(0, 16)}…`) : null,
+    look);
+  if (p.status === 'pending') {
+    card.append(decisionActions(`/proposals/${enc(p.id)}`, (action, res) => {
+      if (action === 'approve' && res.ok) return upload ? `${p.recordId} is in ${bucket} now.` : `${p.recordId} deleted.`;
+      if (action === 'approve' && res.status === 409) return `Not applied: ${res.data?.proposal?.decisionNote || res.data?.message || 'it no longer fits.'}`;
+      return null;
+    }));
+  } else {
+    card.append(h('div', { class: 'decided' },
+      `${p.status === 'rejected' ? 'Rejected' : p.status === 'applied' ? 'Applied' : 'Could not apply'} by ${p.decidedBy || '—'}, ${fmtTime(p.decidedAt)}`,
       p.decisionNote ? h('div', null, `“${p.decisionNote}”`) : null));
   }
 

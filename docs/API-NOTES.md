@@ -11,6 +11,8 @@ A 202 always means "nothing happened yet: a person has to decide". What comes wi
 | A row write (`POST`, `PATCH`, `PUT`, `DELETE` on records, or a batch) | `{ "status": "pending_approval", "proposal": { … } }` |
 | A change set (`POST /changesets`) | `{ "changeSet": "<id>", "status": "pending", "proposals": [ … ] }` |
 | An approval that needs a second person | `{ "status": "needs_more_approvals", "proposal": { … } }` |
+| A schema change an agent asks for (`POST /schema/proposals`) | `{ "status": "pending", "proposal": { … } }`, the proposal's operation `schema.create_table`, `schema.add_field` and so on |
+| A file upload or delete that needs approval (`PUT`/`DELETE` on `/buckets/{b}/files/…`) | `{ "status": "pending", "proposal": { … } }` (an upload also has `file`: its size, type and SHA-256). A resumable upload finishes with 204 and an `X-Anchorbase-Proposal` header instead |
 | A job, a stream message, an undo, a handoff | The job, message, undo or handoff itself, with its own `status` |
 
 Read `status` first; the proposal (or proposals) are where their ids are.

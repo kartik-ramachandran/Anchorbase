@@ -80,7 +80,7 @@ public sealed class OrgGold(ControlDb control, AccountService accounts, RegionCl
             var v = await db.GoldViews.AsNoTracking().SingleOrDefaultAsync(x => x.ProjectId == d.ProjectId && x.Name == view && x.Shared, ct);
             if (v is null) continue;
             var principal = await scope.ServiceProvider.GetRequiredService<AccountService>().MemberPrincipalAsync(who, d.ProjectId, ct);
-            if (principal is null || !principal.CanRead(v.Source)) continue;
+            if (principal is null || !Gold.GoldService.Readable(principal, v)) continue;
             var read = await gold.ReadAsync(principal, d.ProjectId, view, new Dictionary<string, string>(), null, 10_000, refresh: true, ct, forSharing: true);
             result.Add(new ProjectGold(d.ProjectId, d.Name, here, read.BuiltToSeq, read.BuiltToHash, v.MinGroupSize, read.Rows));
         }

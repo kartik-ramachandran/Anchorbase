@@ -22,9 +22,11 @@ public sealed class ControlDb(DbContextOptions<ControlDb> options) : DbContext(o
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
     public DbSet<AnchorSigningKey> AnchorSigningKeys => Set<AnchorSigningKey>();
     public DbSet<OrgAuditEntry> OrgAudit => Set<OrgAuditEntry>();
+    public DbSet<PlatformAuditEntry> PlatformAudit => Set<PlatformAuditEntry>();
     public DbSet<AuditSink> AuditSinks => Set<AuditSink>();
     public DbSet<OAuthClient> OAuthClients => Set<OAuthClient>();
     public DbSet<OAuthGrant> OAuthGrants => Set<OAuthGrant>();
+    public DbSet<SamlMessageId> SamlMessageIds => Set<SamlMessageId>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -87,6 +89,12 @@ public sealed class ControlDb(DbContextOptions<ControlDb> options) : DbContext(o
             e.Property(x => x.Id).ValueGeneratedOnAdd();
             e.HasIndex(x => new { x.OrganizationId, x.Id });
         });
+        b.Entity<PlatformAuditEntry>(e =>
+        {
+            e.ToTable("PlatformAudit");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Id).ValueGeneratedOnAdd();
+        });
         b.Entity<AuditSink>(e => { e.HasKey(x => x.Id); e.HasIndex(x => x.OwnerId); });
         b.Entity<OAuthClient>(e => e.HasKey(x => x.Id));
         b.Entity<OAuthGrant>(e =>
@@ -95,6 +103,12 @@ public sealed class ControlDb(DbContextOptions<ControlDb> options) : DbContext(o
             e.HasIndex(x => x.CodeHash).IsUnique();
             e.HasIndex(x => x.RefreshHash).IsUnique();
             e.HasIndex(x => x.KeyId);
+        });
+        b.Entity<SamlMessageId>(e =>
+        {
+            e.ToTable("SamlMessageIds");
+            e.HasKey(x => x.Id);
+            e.HasIndex(x => x.ExpiresAt);
         });
     }
 }

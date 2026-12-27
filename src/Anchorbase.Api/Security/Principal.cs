@@ -26,7 +26,8 @@ public sealed record Grant(
     bool RequireApproval = true,
     IReadOnlyList<string>? Fields = null,
     IReadOnlyList<string>? Masked = null,
-    string? Rows = null);
+    string? Rows = null,
+    bool Schema = false);
 
 /// <summary>Who made a change, as written to the audit log.</summary>
 public sealed record Actor(string Id, string Name, string Kind);
@@ -214,11 +215,14 @@ public sealed class KeyAuthMiddleware(RequestDelegate next)
         }
 
         // Cookie-authenticated changes, and every sign-in form post, must carry the studio header. A page on another
-        // site cannot add a custom header without a CORS preflight, which this server never grants: no CSRF.
+        // site cannot add a custom header without a CORS preflight, which this server never grants: no CSRF. The one
+        // exception is the SAML ACS, which a provider's page posts to: its signed response and the cookie this browser got
+        // when it started the sign-in stand in for the header.
         var unsafeMethod = !HttpMethods.IsGet(http.Request.Method) && !HttpMethods.IsHead(http.Request.Method) && !HttpMethods.IsOptions(http.Request.Method);
         if (unsafeMethod && token is null
             && (http.Items.ContainsKey(Accounts.AccountApi.UserItem) || http.Request.Path.StartsWithSegments("/auth"))
-            && !http.Request.Headers.ContainsKey(Accounts.AccountApi.StudioHeader))
+            && !http.Request.Headers.ContainsKey(Accounts.AccountApi.StudioHeader)
+            && !Accounts.SamlService.IsAcs(http.Request.Path))
         {
             http.Response.StatusCode = StatusCodes.Status403Forbidden;
             await http.Response.WriteAsJsonAsync(new { error = "csrf", message = $"Send the {Accounts.AccountApi.StudioHeader} header with this request." });

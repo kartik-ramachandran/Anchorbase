@@ -285,7 +285,7 @@ public sealed class PlatformTests(TestHost host) : IClassFixture<TestHost>
         Assert.Equal((HttpStatusCode)415, (await p.Owner.PutAsync($"{b}/photos/files/a.pdf", Content(bytes, "application/pdf"))).StatusCode);
         Assert.Equal((HttpStatusCode)422, (await p.Owner.PutAsync($"{b}/photos/files/a%2F..%2F..%2Fescape.txt", Content(bytes, "text/plain"))).StatusCode);
 
-        // Agents need a grant, and uploads cannot wait for approval yet.
+        // Agents need a grant; an upload that needs approval is held (UploadApprovalTests).
         var reader = await host.CreateAgentAsync(p, new { name = "r", kind = "agent", grants = new[] { new { collection = "notes", read = true } } });
         Assert.Equal(HttpStatusCode.Forbidden, (await reader.GetAsync($"{b}/photos/files/site/one.txt")).StatusCode);
         var gated = await host.CreateAgentAsync(p, new
@@ -293,8 +293,8 @@ public sealed class PlatformTests(TestHost host) : IClassFixture<TestHost>
             name = "g", kind = "agent", grants = new[] { new { collection = "bucket:photos", read = true, write = true, requireApproval = true } },
         });
         var gatedRes = await gated.PutAsync($"{b}/photos/files/g.txt", Content(bytes, "text/plain"));
-        Assert.Equal(HttpStatusCode.Forbidden, gatedRes.StatusCode);
-        Assert.Equal("approval_not_supported", (await gatedRes.Json())["error"]!.GetValue<string>());
+        Assert.Equal(HttpStatusCode.Accepted, gatedRes.StatusCode);
+        Assert.Equal("pending", (await gatedRes.Json())["status"]!.GetValue<string>());
         var direct = await host.CreateAgentAsync(p, new
         {
             name = "d", kind = "agent", grants = new[] { new { collection = "bucket:photos", read = true, write = true, requireApproval = false } },

@@ -48,16 +48,19 @@ public static class BackupApi
         // The platform admin sees any project's backups, including a deleted project's, to restore it.
         app.MapGet("/v1/admin/backups/{projectId}", async (string projectId, HttpContext http, BackupService backups, CancellationToken ct) =>
         {
-            if (Security.Access.GetPrincipal(http) is not { Kind: Security.PrincipalKind.Admin }) throw new ApiError(403, "forbidden", "Send the platform admin key.");
+            Security.PlatformAdmin.Require(http);
             return Results.Ok(await backups.ListAsync(projectId, ct));
         });
 
         // A project lost or deleted, brought back whole under its own id: the platform admin's call.
         app.MapPost("/v1/admin/restore", async (RestoreBody body, HttpContext http, BackupService backups, CancellationToken ct) =>
         {
-            var admin = Security.Access.GetPrincipal(http) ?? throw new ApiError(401, "unauthorized", "Send the platform admin key.");
+            var admin = Security.PlatformAdmin.Require(http);
             if (string.IsNullOrWhiteSpace(body.ProjectId) || string.IsNullOrWhiteSpace(body.Key)) throw new ApiError(422, "invalid", "Name the project and the backup.");
             var (entries, head) = await backups.RestoreAsync(admin, body.ProjectId, body.Key, ct);
+            var control = http.RequestServices.GetRequiredService<Data.ControlDb>();
+            Security.PlatformAdmin.Log(control, http, admin, "project.restored", body.ProjectId, body.Key);
+            await control.SaveChangesAsync(ct);
             return Results.Ok(new { projectId = body.ProjectId, entries, head });
         });
     }

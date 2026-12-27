@@ -21,23 +21,28 @@ public sealed class GraphContext(Principal principal, string projectId, IService
     public IServiceProvider Services { get; } = services;
     public Dictionary<(string Table, string Id), RecordDto?> Rows { get; } = [];
 
+    /// <summary>Loads referenced rows a table at a time, rather than one by one.</summary>
+    public RowLoader Loader => _loader ??= new RowLoader(this);
+
+    private RowLoader? _loader;
+
     public static GraphContext Of(IResolveFieldContext ctx) => (GraphContext)ctx.UserContext["anchorbase"]!;
 }
 
 /// <summary>
 /// Builds a project's GraphQL schema from its tables, in the style of Supabase's pg_graphql: for each table a
 /// <c>&lt;table&gt;Collection</c> connection with filter, orderBy, first/after/offset and totalCount, a lookup by id,
-/// <c>insertInto…</c>, <c>update…</c> and <c>deleteFrom…</c> mutations, and fields that follow references both ways.
-/// Only tables the caller can read appear, and only the mutations their grants allow. Writes go through the same
-/// path as REST, so approvals and the audit log apply; changes held for approval come back as proposals.
+/// <c>insertInto…</c>, <c>update…</c> and <c>deleteFrom…</c> mutations, fields that follow references both ways, an
+/// <c>aggregate</c> on every collection, and a <c>…Changes</c> subscription per table (over a WebSocket, see
+/// <see cref="GraphSockets"/>). Only tables the caller can read appear, only the fields they see in full can be
+/// aggregated, and only the mutations their grants allow. Writes go through the same path as REST, so approvals and the
+/// audit log apply; changes held for approval come back as proposals. Cursors are keyset cursors (<see cref="GraphCursor"/>).
 /// </summary>
 public static class GraphSchema
 {
     private const int DefaultPage = 30, MaxPage = 1000;
 
     private sealed record Table(CollectionDef Def, string Name, string GName, string TypeName, IReadOnlyList<FieldDef> Fields);
-
-    private sealed record Connection(RecordPage Page, int Offset);
 
     private sealed record Edge(string Cursor, RecordDto Node);
 
@@ -57,6 +62,7 @@ public static class GraphSchema
         public readonly JsonScalar Json = new();
         public readonly EnumerationGraphType FilterIs = new() { Name = "FilterIs" };
         public readonly EnumerationGraphType Direction = new() { Name = "OrderByDirection" };
+        public readonly EnumerationGraphType Operation = new() { Name = "ChangeOperation", Description = "What happened to a row." };
         public readonly ObjectGraphType PageInfo = new() { Name = "PageInfo" };
         public readonly ObjectGraphType Proposal = new() { Name = "Proposal", Description = "A change waiting for a person to approve it." };
         public readonly Dictionary<string, InputObjectGraphType> Filters = [];
@@ -66,11 +72,22 @@ public static class GraphSchema
             FilterIs.Add("NULL", "NULL");
             FilterIs.Add("NOT_NULL", "NOT_NULL");
             foreach (var d in new[] { "AscNullsFirst", "AscNullsLast", "DescNullsFirst", "DescNullsLast" }) Direction.Add(d, d);
+            foreach (var o in RowChange.Operations) Operation.Add(o, o);
 
-            Field(PageInfo, "hasNextPage", NonNull(Boolean), c => ((Connection)c.Source!).Page.HasMore);
-            Field(PageInfo, "hasPreviousPage", NonNull(Boolean), c => ((Connection)c.Source!).Offset > 0);
-            Field(PageInfo, "startCursor", String, c => ((Connection)c.Source!) is var x && x.Page.Rows.Count > 0 ? Cursor(x.Offset) : null);
-            Field(PageInfo, "endCursor", String, c => ((Connection)c.Source!) is var x && x.Page.Rows.Count > 0 ? Cursor(x.Offset + x.Page.Rows.Count - 1) : null);
+            FieldAsync(PageInfo, "hasNextPage", NonNull(Boolean), async c => (await ((Connection)c.Source!).PageAsync(c.CancellationToken)).HasMore);
+            Field(PageInfo, "hasPreviousPage", NonNull(Boolean), c => ((Connection)c.Source!).Continues);
+            FieldAsync(PageInfo, "startCursor", String, async c =>
+            {
+                var x = (Connection)c.Source!;
+                var rows = (await x.PageAsync(c.CancellationToken)).Rows;
+                return rows.Count > 0 ? x.CursorOf(rows[0]) : null;
+            });
+            FieldAsync(PageInfo, "endCursor", String, async c =>
+            {
+                var x = (Connection)c.Source!;
+                var rows = (await x.PageAsync(c.CancellationToken)).Rows;
+                return rows.Count > 0 ? x.CursorOf(rows[^1]) : null;
+            });
 
             Field(Proposal, "id", NonNull(Id), c => ((ProposalDto)c.Source!).Id);
             Field(Proposal, "status", NonNull(String), c => ((ProposalDto)c.Source!).Status);
@@ -106,7 +123,7 @@ public static class GraphSchema
     {
         var kit = new Kit();
         var readable = collections.Where(c => principal.CanRead(c.Name)).OrderBy(c => c.Name, StringComparer.Ordinal).ToList();
-        var takenTypes = new HashSet<string>(StringComparer.Ordinal) { "Query", "Mutation", "PageInfo", "Proposal" };
+        var takenTypes = new HashSet<string>(StringComparer.Ordinal) { "Query", "Mutation", "Subscription", "PageInfo", "Proposal", "ChangeOperation" };
         var tables = readable.Select(c =>
         {
             var gname = c.Name.Replace('.', '_');
@@ -151,13 +168,16 @@ public static class GraphSchema
             Field(edge, "node", NonNull(obj), c => ((Edge)c.Source!).Node);
 
             var connection = new ObjectGraphType { Name = $"{t.TypeName}Connection" };
-            Field(connection, "edges", NonNull(new ListGraphType(NonNull(edge))), c =>
+            FieldAsync(connection, "edges", NonNull(new ListGraphType(NonNull(edge))), async c =>
             {
                 var x = (Connection)c.Source!;
-                return x.Page.Rows.Select((r, i) => new Edge(Cursor(x.Offset + i), r)).ToList();
+                return (await x.PageAsync(c.CancellationToken)).Rows.Select(r => new Edge(x.CursorOf(r), r)).ToList();
             });
             Field(connection, "pageInfo", NonNull(kit.PageInfo), c => c.Source);
-            Field(connection, "totalCount", kit.Int, c => ((Connection)c.Source!).Page.Total is { } n ? (int)Math.Min(n, int.MaxValue) : null);
+            FieldAsync(connection, "totalCount", kit.Int, async c => await ((Connection)c.Source!).TotalAsync(c.CancellationToken) is { } n ? (int)Math.Min(n, int.MaxValue) : null,
+                "Rows matching the filter, on every page.");
+            Field(connection, "aggregate", NonNull(AggregateType(kit, t, principal)), c => ((Connection)c.Source!).Aggregate,
+                "Count, sum, average, minimum and maximum over every row the filter matches, not just this page.");
             connections[t.Name] = connection;
 
             var filter = new InputObjectGraphType { Name = $"{t.TypeName}Filter" };
@@ -194,11 +214,9 @@ public static class GraphSchema
                     Name = name,
                     Description = $"The {target.Name} row {f.Name} points at.",
                     ResolvedType = objects[target.Name],
-                    Resolver = new FuncFieldResolver<object?>(async c =>
-                    {
-                        var id = Read(((RecordDto)c.Source!).Data as JsonObject, field)?.ToString();
-                        return id is null ? null : await RowAsync(GraphContext.Of(c), target.Name, id, c.CancellationToken);
-                    }),
+                    // Batched: every row on the page asks, then one query per table answers them all.
+                    Resolver = new FuncFieldResolver<object?>(c =>
+                        Read(((RecordDto)c.Source!).Data as JsonObject, field)?.ToString() is { } id ? GraphContext.Of(c).Loader.Load(target.Name, id) : null),
                 });
             }
         }
@@ -220,11 +238,11 @@ public static class GraphSchema
                     Description = $"Rows of {source.Name} whose {f.Name} points at this row.",
                     ResolvedType = NonNull(connections[source.Name]),
                     Arguments = CollectionArgs(kit, filters[source.Name], orders[source.Name]),
-                    Resolver = new FuncFieldResolver<object?>(async c =>
+                    Resolver = new FuncFieldResolver<object?>(c =>
                     {
                         var parent = (RecordDto)c.Source!;
                         Filter link = new Filter.Compare(field.Name, "eq", parent.Id);
-                        return await CollectionAsync(c, src, link);
+                        return CollectionAsync(c, src, link);
                     }),
                 });
             }
@@ -241,7 +259,7 @@ public static class GraphSchema
                 Description = $"Rows of {t.Name}, filtered, sorted and paged.",
                 ResolvedType = NonNull(connections[t.Name]),
                 Arguments = CollectionArgs(kit, filters[t.Name], orders[t.Name]),
-                Resolver = new FuncFieldResolver<object?>(async c => await CollectionAsync(c, table, null)),
+                Resolver = new FuncFieldResolver<object?>(c => CollectionAsync(c, table, null)),
             });
             query.AddField(new FieldType
             {
@@ -249,13 +267,43 @@ public static class GraphSchema
                 Description = $"One row of {t.Name} by id.",
                 ResolvedType = objects[t.Name],
                 Arguments = new QueryArguments(new QueryArgument(NonNull(kit.Id)) { Name = "id" }),
-                Resolver = new FuncFieldResolver<object?>(async c =>
-                    await RowAsync(GraphContext.Of(c), table.Name, c.GetArgument<string>("id"), c.CancellationToken)),
+                Resolver = new FuncFieldResolver<object?>(c => GraphContext.Of(c).Loader.Load(table.Name, c.GetArgument<string>("id"))),
             });
         }
 
         if (tables.Count == 0)
             Field(query, "_empty", kit.String, _ => null, "There are no tables you can read yet.");
+
+        // Subscriptions: each table's row changes as they happen. They run over a WebSocket (GraphSockets), which hands
+        // each change in as the root value once it has passed the caller's access checks.
+        var subscription = new ObjectGraphType { Name = "Subscription" };
+        foreach (var t in tables)
+        {
+            var table = t;
+            var change = new ObjectGraphType { Name = $"{t.TypeName}Change", Description = $"A row of {t.Name} added, changed or deleted." };
+            Field(change, "operation", NonNull(kit.Operation), c => ((RowChange)c.Source!).Operation);
+            Field(change, "id", NonNull(kit.Id), c => ((RowChange)c.Source!).Id);
+            Field(change, "seq", NonNull(kit.Long), c => ((RowChange)c.Source!).Seq, "Where the change sits in the project's history (its audit sequence number).");
+            Field(change, "record", NonNull(objects[t.Name]), c => ((RowChange)c.Source!).Record, "The row after the change. For a delete, the row as it was.");
+            subscription.AddField(new FieldType
+            {
+                Name = $"{t.GName}Changes",
+                Description = $"Rows of {t.Name} as they are added, changed and deleted, from now on: only those the filter matches (after the change; for a delete, before it).",
+                ResolvedType = change,
+                Arguments = new QueryArguments(
+                    new QueryArgument(filters[t.Name]) { Name = "filter" },
+                    new QueryArgument(new ListGraphType(NonNull(kit.Operation))) { Name = "operations", Description = "Only these kinds of change (default: all)." }),
+                // GraphSockets runs subscriptions itself, once per change; GraphQL.NET's own streaming is never used.
+                StreamResolver = new SourceStreamResolver<object>((Func<IResolveFieldContext, IObservable<object?>>)(_ => throw new ExecutionError("Subscriptions run over a WebSocket.") { Code = "websocket_required" })),
+                Resolver = new FuncFieldResolver<object?>(c => c.RootValue switch
+                {
+                    RowChange e when e.Table == table.Name => e,
+                    SubscriptionProbe probe => probe.Take(table.Name, ToFilter(Arg(c, "filter")),
+                        (Arg(c, "operations") as IEnumerable<object?>)?.Select(o => o?.ToString() ?? "").ToHashSet(StringComparer.Ordinal)),
+                    _ => throw new ExecutionError("Subscriptions run over a WebSocket: connect to this endpoint with the graphql-transport-ws protocol.") { Code = "websocket_required" },
+                }),
+            });
+        }
 
         // Root mutation: only what the caller's grants allow.
         var mutation = new ObjectGraphType { Name = "Mutation" };
@@ -338,6 +386,7 @@ public static class GraphSchema
 
         var schema = new Schema { Query = query, NameConverter = GraphQL.Conversion.DefaultNameConverter.Instance };
         if (mutation.Fields.Count > 0) schema.Mutation = mutation;
+        if (subscription.Fields.Count > 0) schema.Subscription = subscription;
         return schema;
     }
 
@@ -350,49 +399,105 @@ public static class GraphSchema
         new QueryArgument(filter) { Name = "filter" },
         new QueryArgument(new ListGraphType(NonNull(order))) { Name = "orderBy" });
 
-    private static async Task<object?> CollectionAsync(IResolveFieldContext c, Table table, Filter? extra)
+    private static object CollectionAsync(IResolveFieldContext c, Table table, Filter? extra)
     {
         var g = GraphContext.Of(c);
         var filter = ToFilter(Arg(c, "filter"));
         if (extra is not null) filter = filter is null ? extra : new Filter.And([filter, extra]);
+        var asked = ToOrder(Arg(c, "orderBy"));
+        // Keyset paging needs every row in one place: the order asked for (oldest first by default), then the row id.
+        var order = GraphCursor.WithId(asked.Count > 0 ? asked : [new Sort(QueryService.SeqField)]);
         var offset = Math.Max(0, Arg(c, "offset") is int o ? o : 0);
-        if (Arg(c, "after") is string after) offset += Uncursor(after) + 1;
-        var first = Math.Clamp(Arg(c, "first") is int f ? f : DefaultPage, 1, MaxPage);
-        var wantsCount = c.SubFields?.ContainsKey("totalCount") == true;
-
-        try
+        var where = filter;
+        var keyset = false;
+        switch (Arg(c, "after") is string after ? GraphCursor.Read(after) : null)
         {
-            var page = await g.Services.GetRequiredService<QueryService>().RunAsync(g.Principal, g.ProjectId,
-                new RecordQuery(table.Name, filter, ToOrder(Arg(c, "orderBy")), offset, first, wantsCount), c.CancellationToken);
-            return new Connection(page, offset);
+            case GraphCursor.Offset old:
+                offset += old.Index + 1;
+                break;
+            case GraphCursor.After next:
+                if (asked.Count > 0 && !GraphCursor.SameOrder(order, next.Order))
+                    throw new ExecutionError("That cursor was made for another order: send the same orderBy, or none.") { Code = "invalid_cursor" };
+                order = next.Order;
+                where = where is null ? next.Rows : new Filter.And([where, next.Rows]);
+                keyset = true;
+                break;
         }
-        catch (ApiError e)
+
+        var first = Math.Clamp(Arg(c, "first") is int f ? f : DefaultPage, 1, MaxPage);
+        var wantsCount = c.SubFields?.Values.Any(s => s.Field.Name.StringValue == "totalCount") == true;
+        return new Connection(g, table.Name, filter, where, order, offset, first, wantsCount, keyset || offset > 0);
+    }
+
+    /// <summary>
+    /// One page of a table: read when something on it is asked for, so a query for the aggregate alone reads no rows.
+    /// The filter (without the cursor) is kept for totalCount and the aggregate, which cover every page.
+    /// </summary>
+    private sealed class Connection(GraphContext g, string table, Filter? filter, Filter? where, IReadOnlyList<Sort> order, int offset, int first,
+        bool count, bool continues)
+    {
+        private Task<RecordPage>? _page;
+        private AggregateRequest? _aggregate;
+
+        /// <summary>Whether this page starts after others (from a cursor or an offset).</summary>
+        public bool Continues => continues;
+
+        public AggregateRequest Aggregate => _aggregate ??= new AggregateRequest(g, table, filter);
+
+        public Task<RecordPage> PageAsync(CancellationToken ct) => _page ??= LoadAsync(ct);
+
+        public string CursorOf(RecordDto row) => GraphCursor.Encode(order, row);
+
+        public async Task<long?> TotalAsync(CancellationToken ct)
         {
-            throw new ExecutionError(e.Message) { Code = e.Code };
+            // After a cursor the page's own query covers only the rows that follow, so count the filter by itself.
+            if (ReferenceEquals(where, filter)) return (await PageAsync(ct)).Total;
+            return (await Aggregate.ResultAsync(ct)).Count;
+        }
+
+        private async Task<RecordPage> LoadAsync(CancellationToken ct)
+        {
+            try
+            {
+                return await g.Services.GetRequiredService<QueryService>().RunAsync(g.Principal, g.ProjectId,
+                    new RecordQuery(table, where, order, offset, first, count && ReferenceEquals(where, filter)), ct);
+            }
+            catch (ApiError e)
+            {
+                throw new ExecutionError(e.Message) { Code = e.Code };
+            }
         }
     }
 
-    private static async Task<RecordDto?> RowAsync(GraphContext g, string table, string id, CancellationToken ct)
+    /// <summary>The aggregate object for a table: count, then sum, avg, min and max over the fields that allow them.</summary>
+    private static ObjectGraphType AggregateType(Kit kit, Table t, Principal principal)
     {
-        if (!g.Principal.CanRead(table)) return null;
-        if (g.Rows.TryGetValue((table, id), out var cached)) return cached;
-        var row = await g.Services.GetRequiredService<RecordService>().GetAsync(g.ProjectId, table, id, null, ct);
-        if (row is not null && g.Principal.App is not null)
+        var aggregate = new ObjectGraphType { Name = $"{t.TypeName}Aggregate", Description = $"Totals over the rows of {t.Name} that the filter matches." };
+        Field(aggregate, "count", NonNull(kit.Int), c => ((AggregateRequest)c.Source!).Count());
+        foreach (var fn in QueryService.AggregateFunctions)
         {
-            var def = await RecordService.FindCollectionAsync(g.Services.GetRequiredService<Data.AnchorDb>(), g.ProjectId, table, ct);
-            if (!Auth.AppRules.CanSee(g.Principal, table, row.Data, row.Id, def is null ? null : Json.Read<List<FieldDef>>(def.FieldsJson))) row = null;
+            // Never a field this caller sees masked or not at all: a sum would give its values away.
+            var eligible = t.Fields.Where(f => QueryService.Aggregates(fn, f.Type) && FieldAccess.SightOf(principal, t.Name, f.Name) is FieldAccess.Sight.Full).ToList();
+            if (eligible.Count == 0) continue;
+            var of = new ObjectGraphType { Name = $"{t.TypeName}{Pascal(fn)}Aggregate" };
+            foreach (var f in eligible)
+            {
+                var name = f.Name;
+                var function = fn;
+                IGraphType type = fn switch { "avg" => kit.Decimal, "sum" when f.Type == "integer" => kit.Long, _ => OutputType(kit, f) };
+                Field(of, f.Name, type, c => ((AggregateRequest)c.Source!).Of(function, name));
+            }
+
+            Field(aggregate, fn, NonNull(of), c => c.Source, fn switch
+            {
+                "sum" => "Sums of number fields (null when no row has a value).",
+                "avg" => "Averages of number fields.",
+                "min" => "Smallest values.",
+                _ => "Largest values.",
+            });
         }
 
-        if (row is { Deleted: true }) row = null;
-        // A key held to some rows and fields sees a reference the same way it sees the table itself.
-        if (row is not null && FieldAccess.Limited(g.Principal, table))
-        {
-            var db = g.Services.GetRequiredService<Data.AnchorDb>();
-            row = await Endpoints.Api.RowVisibleAsync(db, g.Principal, g.ProjectId, table, row, ct) ? FieldAccess.Shape(g.Principal, row) : null;
-        }
-
-        g.Rows[(table, id)] = row;
-        return row;
+        return aggregate;
     }
 
     /// <summary>The rows an update or delete applies to: those matching the filter, refusing if there are more than atMost.</summary>
@@ -570,21 +675,8 @@ public static class GraphSchema
     private static void Field(ObjectGraphType obj, string name, IGraphType type, Func<IResolveFieldContext, object?> resolve, string? description = null) =>
         obj.AddField(new FieldType { Name = name, ResolvedType = type, Description = description, Resolver = new FuncFieldResolver<object?>(resolve) });
 
-    private static string Cursor(int index) => Convert.ToBase64String(Encoding.UTF8.GetBytes($"o:{index}"));
-
-    private static int Uncursor(string cursor)
-    {
-        try
-        {
-            var text = Encoding.UTF8.GetString(Convert.FromBase64String(cursor));
-            if (text.StartsWith("o:", StringComparison.Ordinal) && int.TryParse(text[2..], NumberStyles.None, CultureInfo.InvariantCulture, out var i)) return i;
-        }
-        catch (FormatException)
-        {
-        }
-
-        throw new ExecutionError("That cursor is not valid.") { Code = "invalid" };
-    }
+    private static void FieldAsync(ObjectGraphType obj, string name, IGraphType type, Func<IResolveFieldContext, Task<object?>> resolve, string? description = null) =>
+        obj.AddField(new FieldType { Name = name, ResolvedType = type, Description = description, Resolver = new FuncFieldResolver<object?>(c => new ValueTask<object?>(resolve(c))) });
 
     private static string Pascal(string snake) =>
         string.Concat(snake.Split('_', StringSplitOptions.RemoveEmptyEntries).Select(p => char.ToUpperInvariant(p[0]) + p[1..]));

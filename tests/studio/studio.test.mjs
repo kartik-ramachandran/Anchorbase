@@ -46,7 +46,8 @@ async function studio(t, p, view, viewport = { width: 1440, height: 900 }) {
   const page = await browser.newPage({ viewport });
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
-  page.on('console', (m) => { if (m.type() === 'error' && !/status of (404|409|422|423)/.test(m.text())) errors.push(m.text()); });
+  // Answers the studio expects, and the connection the storage test cuts on purpose, are not script errors.
+  page.on('console', (m) => { if (m.type() === 'error' && !/status of (404|409|422|423)|ERR_CONNECTION_RESET/.test(m.text())) errors.push(m.text()); });
   await page.addInitScript((key) => sessionStorage.setItem('anchorbase.key', key), p.owner);
   await page.goto(`${base}/app#${view}`, { waitUntil: 'networkidle' });
   await page.waitForSelector('.main .page', { state: 'attached' });
@@ -315,6 +316,47 @@ test('app-user policies, file rules and claims are set in Authentication', async
   assert.equal(users.find((u) => u.id === user.id).claims.region, 'nz');
 });
 
+test('a large file goes up in parts through a dropped connection, and images show thumbnails and resized links', async (t) => {
+  const p = await project('Studio storage');
+  t.after(p.cleanup);
+  await p.api('POST', '/buckets', { name: 'products' });
+  // A 2 by 2 PNG product photo.
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4zwAE/xkgFAAb8gP91pbyKwAAAABJRU5ErkJggg==', 'base64');
+  const put = await fetch(`${base}${p.P('/buckets/products/files/kettle.png')}`, { method: 'PUT', headers: { Authorization: `Bearer ${p.owner}`, 'Content-Type': 'image/png' }, body: png });
+  assert.equal(put.status, 201);
+
+  const page = await studio(t, p, 'home');
+  await page.evaluate(() => { location.hash = 'storage'; });
+  await page.waitForFunction(() => document.querySelector('img.file-thumb')?.src.startsWith('blob:'));
+
+  // The first part is cut off on its way: the studio asks where the server got to and carries on.
+  let dropped = 0;
+  await page.route('**/storage/upload/resumable/*', (route) => {
+    if (route.request().method() === 'PATCH' && dropped++ === 0) return route.abort('connectionreset');
+    return route.continue();
+  });
+  const size = 7 * 1024 * 1024;
+  await page.locator('input[type=file]').setInputFiles({ name: 'catalogue.bin', mimeType: 'application/octet-stream', buffer: Buffer.alloc(size, 7) });
+  await page.waitForFunction(() => document.querySelector('#toast')?.textContent.includes('Uploaded 1 file'), null, { timeout: 30000 });
+  assert.ok(dropped >= 3, 'one dropped part, then two parts');
+  const files = await p.api('GET', '/buckets/products/files');
+  assert.equal(files.find((f) => f.path === 'catalogue.bin').size, size);
+  await page.getByText('catalogue.bin').waitFor();
+
+  // A signed link to a smaller copy of the photo.
+  await page.getByRole('button', { name: 'Copy a link to kettle.png' }).click();
+  await page.locator('.drawer').getByText('Resize the image').click();
+  await page.getByLabel('Width (px)').fill('32');
+  await page.locator('.drawer').getByRole('button', { name: 'WebP' }).click();
+  const signed = page.waitForResponse((r) => r.url().endsWith('/buckets/products/sign'));
+  await page.locator('.drawer').getByRole('button', { name: 'Copy link' }).click();
+  const link = (await (await signed).json()).url;
+  assert.match(link, /\/storage\/v1\/render\/image\/signed\/.+width=32.*format=webp/);
+  const image = await fetch(link);
+  assert.equal(image.status, 200);
+  assert.equal(image.headers.get('content-type'), 'image/webp');
+});
+
 test('a preview branch is made, compared and merged from Settings', async (t) => {
   const p = await project('Studio branches');
   t.after(p.cleanup);
@@ -399,4 +441,101 @@ test('approvals fit a phone: the diff stacks and the buttons are thumb-sized', a
   await page.locator('.approvals-list .pick').first().check();
   const bar = await page.locator('.bulk-bar').boundingBox();
   assert.ok(bar.y > 844 / 2, `the bar sits at ${bar.y}px`);
+});
+
+test('the admin dashboard finds a project and stops its agents, without showing its rows', async (t) => {
+  const p = await project('Studio admin dashboard');
+  t.after(p.cleanup);
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+    const page = await browser.newPage({ viewport });
+    const errors = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    page.on('console', (m) => { if (m.type() === 'error' && !/status of 401/.test(m.text())) errors.push(m.text()); });
+    t.after(async () => { await page.close(); assert.deepEqual(errors, [], 'script errors in the admin dashboard'); });
+
+    await page.goto(`${base}/admin`, { waitUntil: 'networkidle' });
+    await page.fill('#admin-key', admin);
+    await page.getByRole('button', { name: 'Open the dashboard' }).click();
+    await page.waitForSelector('.tiles');
+    for (const view of ['projects', 'orgs', 'people', 'servers', 'log', 'overview']) {
+      await page.evaluate((v) => { location.hash = v; }, view);
+      await page.waitForLoadState('networkidle');
+      await page.waitForTimeout(150);
+      assert.ok(!(await page.locator('.main').innerText()).includes('Something went wrong'), `${view} at ${viewport.width}px`);
+      assert.ok(await page.evaluate(() => document.querySelector('.main').scrollWidth <= window.innerWidth + 1), `${view} is wider than the screen`);
+    }
+    if (viewport.width < 600) continue;
+
+    await page.evaluate(() => { location.hash = 'projects'; });
+    await page.locator('.admin-search').fill('Studio admin dashboard');
+    await page.locator('tr.clickable', { hasText: 'Studio admin dashboard' }).click();
+    const drawerEl = page.locator('.drawer.open');
+    await drawerEl.getByRole('button', { name: 'Pause agents' }).click();
+    await drawerEl.getByRole('button', { name: 'Resume agents' }).waitFor();
+    // The agent is refused while paused.
+    await assert.rejects(p.agent('GET', '/collections/customers/records'), /423/);
+    // Names and sizes only: no customer from the table.
+    assert.ok(!(await drawerEl.innerText()).includes('Customer c1'));
+    await drawerEl.getByRole('button', { name: 'Resume agents' }).click();
+    await drawerEl.getByRole('button', { name: 'Pause agents' }).waitFor();
+    await p.agent('GET', '/collections/customers/records');
+  }
+});
+
+test('GraphQL shows totals, and live changes as they happen', async (t) => {
+  const p = await project('Studio GraphQL live');
+  t.after(p.cleanup);
+  const page = await studio(t, p, 'graphql');
+  const output = page.locator('.gql-output');
+
+  await page.getByRole('button', { name: 'Totals', exact: true }).click();
+  await page.getByRole('button', { name: 'Run', exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('.gql-output')?.textContent.includes('"aggregate"'));
+  const totals = JSON.parse(await output.innerText());
+  assert.equal(totals.data.customersCollection.aggregate.count, 3);
+  assert.equal(totals.data.customersCollection.aggregate.sum.credit_limit, 22000);
+
+  await page.getByRole('button', { name: 'Live changes', exact: true }).click();
+  await page.getByRole('button', { name: 'Run', exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('.gql-output')?.textContent.includes('Listening'));
+  // The subscription starts once the socket is acknowledged: give it a moment, then change a row.
+  await page.waitForTimeout(500);
+  await p.api('POST', '/collections/customers/records', { id: 'c4', data: { name: 'Customer c4', region: 'nz', credit_limit: 1200, status: 'active' } });
+  await page.waitForFunction(() => document.querySelector('.gql-output')?.textContent.includes('"INSERT"'), null, { timeout: 10000 });
+  assert.match(await output.innerText(), /"id": "c4"/);
+  await page.getByRole('button', { name: 'Stop', exact: true }).click();
+  await page.getByRole('button', { name: 'Run', exact: true }).waitFor();
+});
+
+test('a table change and a file upload an agent asked for are shown in words and approved', async (t) => {
+  const p = await project('Studio held changes');
+  t.after(p.cleanup);
+  const key = await p.api('POST', '/keys', {
+    name: 'records clerk', kind: 'agent',
+    grants: [{ collection: 'customers', read: true, write: true, schema: true }, { collection: 'bucket:receipts', read: true, write: true, requireApproval: true }],
+  });
+  await p.api('POST', '/buckets', { name: 'receipts' });
+  await call(key.secret, 'POST', p.P('/schema/proposals'), { operation: 'add_field', table: 'customers', field: { name: 'account_manager', type: 'string' }, reason: 'Reminders go to the account manager.' });
+  const upload = await fetch(`${base}${p.P('/buckets/receipts/files/R-17.txt')}`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${key.secret}`, 'Content-Type': 'text/plain', 'x-reason': 'Receipt for c1.' }, body: 'Customer c1, $120.00',
+  });
+  assert.equal(upload.status, 202);
+
+  const page = await studio(t, p, 'approvals');
+  const schema = page.locator('article.proposal', { hasText: 'Add account_manager to customers' });
+  await schema.waitFor();
+  assert.ok((await schema.innerText()).includes('Reminders go to the account manager.'));
+  const file = page.locator('article.proposal', { hasText: 'Upload to receipts: R-17.txt' });
+  await file.waitFor();
+  assert.ok((await file.innerText()).includes('text/plain'));
+
+  await schema.getByRole('button', { name: 'Approve' }).click();
+  await page.locator('article.proposal', { hasText: 'Add account_manager to customers' }).waitFor({ state: 'detached' });
+  await page.locator('article.proposal', { hasText: 'Upload to receipts: R-17.txt' }).getByRole('button', { name: 'Approve' }).click();
+  await page.locator('article.proposal', { hasText: 'Upload to receipts: R-17.txt' }).waitFor({ state: 'detached' });
+
+  const tables = await p.api('GET', '/collections');
+  assert.ok(tables.find((c) => c.name === 'customers').fields.some((f) => f.name === 'account_manager'));
+  const files = await p.api('GET', '/buckets/receipts/files');
+  assert.equal(files[0].path, 'R-17.txt');
 });

@@ -1,5 +1,5 @@
 import { P, ago, api, btn, codeBlock, confirmInline, copyField, copyText, drawer, empty, enc, field, h, icon, iconBtn, pageHead, pill, seg, state, toast, toggle } from './core.js';
-import { GRAPHQL_INTROSPECTION, graphqlExamples, runGraphQL, typeName } from './graphql.js';
+import { GRAPHQL_INTROSPECTION, graphqlExamples, isSubscription, runGraphQL, subscribeGraphQL, typeName } from './graphql.js';
 import { page, show } from './projects.js';
 
 // ---------------------------------------------------------------- Authentication (the project's own app users)
@@ -25,7 +25,7 @@ export async function viewAuth(main, current) {
     h('div', null,
       h('div', { class: 'schema-eyebrow' }, icon('user-circle-gear', 14), h('span', null, 'Your app’s users')),
       h('h1', null, 'Authentication'),
-      h('p', { class: 'hint' }, 'Sign-in for the people who use your app: email and password, magic links, Google, GitHub, Microsoft or any OpenID Connect provider, and authenticator codes. Rules decide which rows each user reads and changes.')),
+      h('p', { class: 'hint' }, 'Sign-in for the people who use your app: email and password, magic links, codes by text message, Google, GitHub, Microsoft or any OpenID Connect provider, and authenticator codes. Rules decide which rows each user reads and changes.')),
     h('div', { class: 'auth-switch lacquer' },
       toggle(config.enabled ? 'Sign-in is on' : 'Sign-in is off', config.enabled, (v) => save({ enabled: v }, v ? 'Sign-in for your app is on.' : 'Sign-in for your app is off.'),
         `${config.users.toLocaleString('en-NZ')} ${config.users === 1 ? 'user' : 'users'}`))));
@@ -45,14 +45,14 @@ export async function viewAuth(main, current) {
 
 export async function authUsers(body, current) {
   const s = state.auth;
-  const search = h('input', { type: 'text', placeholder: 'Search by email or id', value: s.search, 'aria-label': 'Search users',
+  const search = h('input', { type: 'text', placeholder: 'Search by email, phone or id', value: s.search, 'aria-label': 'Search users',
     onkeydown: (e) => { if (e.key === 'Enter') { s.search = search.value.trim(); show(); } } });
   body.append(h('div', { class: 'auth-tools' }, search, btn('Add user', { kind: 'primary', icon: 'plus', onclick: () => addUserDrawer() })));
   const r = await api('GET', P(`/app-users?limit=200${s.search ? `&search=${enc(s.search)}` : ''}`));
   if (!current()) return;
   const users = r.ok ? r.data : [];
   if (!users.length) {
-    body.append(empty(s.search ? 'No one matches' : 'No users yet', s.search ? 'Try another email.' : 'People appear here when they sign up in your app, or when you add or invite them.'));
+    body.append(empty(s.search ? 'No one matches' : 'No users yet', s.search ? 'Try another email or number.' : 'People appear here when they sign up in your app, or when you add or invite them.'));
     return;
   }
   const act = (u, patch, done) => async () => {
@@ -61,26 +61,30 @@ export async function authUsers(body, current) {
     show();
   };
   body.append(h('div', { class: 'auth-users' }, users.map((u) => {
+    // Someone who signed up by phone has a stand-in address that never receives mail: show the number instead.
+    const name = u.phone && u.email.endsWith('@users.invalid') ? u.phone : u.email;
     const actions = h('div', { class: 'row-gap' },
-      u.disabled ? btn('Turn on', { small: true, onclick: act(u, { disabled: false }, `${u.email} can sign in again.`) })
-        : btn('Turn off', { small: true, onclick: act(u, { disabled: true }, `${u.email} is signed out and cannot sign in.`) }),
-      !u.confirmed ? btn('Confirm email', { small: true, onclick: act(u, { confirm: true }, 'Confirmed.') }) : null,
+      u.disabled ? btn('Turn on', { small: true, onclick: act(u, { disabled: false }, `${name} can sign in again.`) })
+        : btn('Turn off', { small: true, onclick: act(u, { disabled: true }, `${name} is signed out and cannot sign in.`) }),
+      !u.confirmed && name !== u.phone ? btn('Confirm email', { small: true, onclick: act(u, { confirm: true }, 'Confirmed.') }) : null,
       u.mfa ? btn('Remove authenticator', { small: true, onclick: act(u, { resetMfa: true }, 'Authenticator removed.') }) : null,
       btn('Claims', { small: true, onclick: () => claimsDrawer(u) }),
       h('span', { class: 'spacer' }),
-      btn('Delete', { small: true, kind: 'danger', onclick: (e) => confirmInline(e.currentTarget.parentElement, `Delete ${u.email}`, async () => {
+      btn('Delete', { small: true, kind: 'danger', onclick: (e) => confirmInline(e.currentTarget.parentElement, `Delete ${name}`, async () => {
         const x = await api('DELETE', P(`/app-users/${enc(u.id)}`));
-        toast(x.ok ? `Deleted ${u.email}. Rows they own stay.` : x.data?.message || 'Could not delete it.');
+        toast(x.ok ? `Deleted ${name}. Rows they own stay.` : x.data?.message || 'Could not delete it.');
         show();
       }) }));
     return h('article', { class: `auth-user${u.disabled ? ' off' : ''}` },
-      h('div', { class: 'auth-avatar', 'aria-hidden': 'true' }, u.email.slice(0, 1).toUpperCase()),
+      h('div', { class: 'auth-avatar', 'aria-hidden': 'true' }, name === u.phone ? '#' : u.email.slice(0, 1).toUpperCase()),
       h('div', { class: 'auth-who' },
-        h('b', null, u.email),
+        h('b', null, name),
         h('span', { class: 'hint mono' }, u.id),
+        u.phone && name !== u.phone ? h('span', { class: 'hint mono' }, u.phone) : null,
         h('div', { class: 'auth-tags' },
           u.disabled ? pill('off', 'bad') : null,
-          u.confirmed ? pill('confirmed', 'ok') : pill('not confirmed', 'warn'),
+          name === u.phone ? null : u.confirmed ? pill('confirmed', 'ok') : pill('not confirmed', 'warn'),
+          u.phone ? pill('phone', 'neutral') : null,
           u.mfa ? pill('authenticator', 'neutral') : null,
           ...(u.providers || []).map((p) => pill(p, 'neutral')),
           ...Object.entries(u.claims || {}).slice(0, 4).map(([k, v]) => pill(`${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`, 'neutral')))),
@@ -111,7 +115,11 @@ export function addUserDrawer() {
 export function authMethods(body, config, callbackUrl, save) {
   const d = {
     allowSignUp: config.allowSignUp, passwordSignIn: config.passwordSignIn, confirmEmail: config.confirmEmail, magicLinks: config.magicLinks, requireMfa: config.requireMfa,
+    phoneSignIn: config.phoneSignIn,
   };
+  const smsNote = config.smsProvider === 'outbox'
+    ? 'This server keeps text messages in its outbox folder and does not send them. Set Anchorbase:Sms:Provider to twilio to send them.'
+    : `Codes are sent with ${config.smsProvider}.`;
   const site = h('input', { id: 'am-site', type: 'text', value: config.siteUrl || '', placeholder: 'https://your-app.example' });
   const redirects = h('textarea', { id: 'am-redirects', rows: '3', class: 'mono', placeholder: 'https://staging.your-app.example\nhttp://localhost:5173' }, (config.redirectUrls || []).join('\n'));
   const minutes = h('input', { id: 'am-min', type: 'number', min: '5', max: '1440', value: String(config.accessTokenMinutes) });
@@ -125,6 +133,10 @@ export function authMethods(body, config, callbackUrl, save) {
         toggle('Confirm email before first sign-in', d.confirmEmail, (v) => { d.confirmEmail = v; }, 'A link goes to the address; until it is followed, the password does not work.'),
         toggle('Magic links', d.magicLinks, (v) => { d.magicLinks = v; }, 'Sign in by a link sent by email, no password.'),
         toggle('Require an authenticator for data', d.requireMfa, (v) => { d.requireMfa = v; }, 'Users without one, or who skipped it, cannot read or change rows.')),
+      h('div', { class: 'fn-panel lacquer' },
+        h('h3', null, icon('paper-plane-tilt', 18), 'Phone'),
+        toggle('Sign in by phone', d.phoneSignIn, (v) => { d.phoneSignIn = v; }, 'A six-digit code goes to the number by text message. It works once, for a few minutes.'),
+        h('p', { class: 'hint' }, smsNote)),
       h('div', { class: 'fn-panel lacquer' },
         h('h3', null, icon('arrow-right', 18), 'Where people come back to'),
         field('Site address', site, 'Emailed links and provider sign-ins return here.', 'am-site'),
@@ -185,7 +197,7 @@ function policyBox(table, r) {
   const set = [r.readWhere, r.anonWhere, r.checkWhere].filter(Boolean).length;
   return h('details', { class: 'auth-policies', open: set ? true : null },
     h('summary', null, 'Policies', set ? h('span', { class: 'rule-tag' }, `${set} set`) : null),
-    h('p', { class: 'hint' }, 'Conditions like a REST filter, with {user.id}, {user.email} and {claims.name} filled in for each user. Claims are set by you under Users; users cannot change them.'),
+    h('p', { class: 'hint' }, 'Conditions like a REST filter, with {user.id}, {user.email}, {user.phone} and {claims.name} filled in for each user. Claims are set by you under Users; users cannot change them.'),
     input('readWhere', 'Signed-in users see rows where', 'team=eq.{claims.team}'),
     input('anonWhere', 'People not signed in see rows where', 'published=eq.true'),
     input('checkWhere', 'Rows they add or change must have', 'status=in.(draft,submitted)'));
@@ -261,14 +273,14 @@ const news = await fetch(\`\${base}/collections/news/records\`, { headers: { aut
       h('div', { class: 'fn-panel lacquer' },
         h('h3', null, icon('book-open', 18), 'Sign-in endpoints'),
         h('div', { class: 'auth-endpoints mono' },
-          ['POST /auth/signup', 'POST /auth/token', 'POST /auth/otp', 'POST /auth/recover', 'POST /auth/verify', 'GET /auth/authorize?provider=…', 'GET /auth/user', 'PUT /auth/user', 'POST /auth/logout', 'POST /auth/factors', 'POST /auth/factors/verify', 'POST /auth/mfa/verify']
+          ['POST /auth/signup', 'POST /auth/token', 'POST /auth/otp', 'POST /auth/recover', 'POST /auth/verify', 'POST /auth/verify (type sms)', 'GET /auth/authorize?provider=…', 'GET /auth/user', 'PUT /auth/user', 'POST /auth/logout', 'POST /auth/factors', 'POST /auth/factors/verify', 'POST /auth/mfa/verify']
             .map((x) => h('div', null, x))))),
     codeBlock(snippet, 'From your app'));
 }
 
 export async function viewGraphQL(main, current) {
   const el = page(main);
-  el.append(pageHead('GraphQL', 'Query and change this project\'s tables with GraphQL: filters, sorting, paging, nested references and mutations. Same permissions and approvals as everywhere else.'));
+  el.append(pageHead('GraphQL', 'Query and change this project\'s tables with GraphQL: filters, sorting, paging, totals, nested references, mutations and live changes. Same permissions and approvals as everywhere else.'));
   const cols = await api('GET', P('/collections'));
   if (!current()) return;
   const collections = cols.data || [];
@@ -281,9 +293,40 @@ export async function viewGraphQL(main, current) {
   query.value = state.graphqlQuery || examples[0].query;
   query.addEventListener('input', () => { state.graphqlQuery = query.value; });
 
+  let stopLive = null;
+  function endLive(text) {
+    if (stopLive) stopLive();
+    stopLive = null;
+    runBtn.replaceChildren(icon('play', 16), 'Run');
+    if (text) timing.textContent = text;
+  }
+
+  /** A subscription: changes are listed as they arrive, newest first, until stopped. */
+  function listen(vars) {
+    const events = [];
+    output.textContent = 'Listening. Change a row to see it here.';
+    output.classList.remove('has-errors');
+    timing.textContent = 'Live';
+    runBtn.replaceChildren(icon('stop', 16), 'Stop');
+    stopLive = subscribeGraphQL(query.value, vars, (m) => {
+      if (!current()) { endLive(); return; }
+      if (m.type === 'closed' || m.type === 'complete') {
+        if (stopLive) endLive(m.code && m.code !== 1000 ? `Stopped: ${m.reason || `code ${m.code}`}` : 'Stopped');
+        return;
+      }
+      events.unshift(m.type === 'next' ? m.payload : { errors: m.payload });
+      events.length = Math.min(events.length, 50);
+      output.textContent = JSON.stringify(events, null, 2);
+      output.classList.toggle('has-errors', events.some((x) => x.errors));
+      timing.textContent = `Live · ${events.length === 50 ? 'last 50' : events.length} change${events.length === 1 ? '' : 's'}`;
+    });
+  }
+
   async function run() {
+    if (stopLive) { endLive('Stopped'); return; }
     let vars;
     try { vars = variables.value.trim() ? JSON.parse(variables.value) : undefined; } catch { output.textContent = 'The variables are not valid JSON.'; return; }
+    if (isSubscription(query.value)) { listen(vars); return; }
     runBtn.disabled = true;
     output.textContent = 'Running…';
     const started = performance.now();

@@ -23,7 +23,8 @@ public static class AccountApi
     public sealed record InviteBody(string? Email, string? Role);
     public sealed record RoleBody(string? Role);
     public sealed record AccessBody(string? Role, List<Security.Grant>? Grants, bool? CanApprove);
-    public sealed record SsoBody(string? Issuer, string? ClientId, string? ClientSecret, List<string>? Domains, bool? Enforced, string? DefaultRole);
+    public sealed record SsoBody(string? Issuer, string? ClientId, string? ClientSecret, List<string>? Domains, bool? Enforced, string? DefaultRole,
+        string? Protocol = null, string? Metadata = null, string? MetadataUrl = null);
 
     public const string UserItem = "anchorbase.user";
     public const string StudioHeader = "X-Anchorbase-Studio";
@@ -160,7 +161,11 @@ public static class AccountApi
         auth.MapGet("/sso/check", async (string? email, AccountService accounts, CancellationToken ct) =>
         {
             var org = await accounts.SsoOrgForAsync(AccountService.Normalize(email), ct);
-            return Results.Ok(new { sso = org is not null, organization = org?.Name, enforced = org?.SsoEnforced ?? false });
+            return Results.Ok(new
+            {
+                sso = org is not null, organization = org?.Name, enforced = org?.SsoEnforced ?? false,
+                protocol = org is null ? null : org.SsoProtocol ?? "oidc",
+            });
         });
 
         auth.MapGet("/sso/start", async (string? email, string? org, string? next, HttpContext http, SsoService sso, CancellationToken ct) =>
@@ -183,6 +188,28 @@ public static class AccountApi
             try
             {
                 var (user, next) = await sso.CompleteAsync(http, code, state, ct);
+                SetSessionCookie(http, await accounts.StartSessionAsync(user, "sso", http.Request.Headers.UserAgent, ct));
+                return Results.Redirect(next);
+            }
+            catch (ApiError e)
+            {
+                return Results.Redirect($"/login?error={Uri.EscapeDataString(e.Message)}");
+            }
+        });
+
+        // SAML: this server's metadata for one organisation, and the ACS its identity provider posts the response to.
+        auth.MapGet("/saml/{orgId}/metadata", async (string orgId, HttpContext http, ControlDb db, SamlService saml, CancellationToken ct) =>
+        {
+            if (!await db.Organizations.AsNoTracking().AnyAsync(o => o.Id == orgId, ct))
+                throw new ApiError(404, "not_found", "There is no such organisation.");
+            return Results.Text(saml.SpMetadata(http, orgId), "application/samlmetadata+xml", Encoding.UTF8);
+        });
+
+        auth.MapPost("/saml/{orgId}/acs", async (string orgId, HttpContext http, SamlService saml, AccountService accounts, CancellationToken ct) =>
+        {
+            try
+            {
+                var (user, next) = await saml.CompleteAsync(http, orgId, ct);
                 SetSessionCookie(http, await accounts.StartSessionAsync(user, "sso", http.Request.Headers.UserAgent, ct));
                 return Results.Redirect(next);
             }
@@ -239,12 +266,28 @@ public static class AccountApi
             return Results.Ok(await accounts.SetAccessAsync(a.Principal, projectId, userId, b.Role, b.Grants, b.CanApprove ?? false, ct));
         });
 
-        orgs.MapGet("/{orgId}/sso", async (string orgId, HttpContext http, AccountService accounts, SsoService sso, CancellationToken ct) =>
+        orgs.MapGet("/{orgId}/sso", async (string orgId, HttpContext http, AccountService accounts, SsoService sso, SamlService saml, CancellationToken ct) =>
         {
             var (org, _) = await accounts.RequireMemberAsync(RequireUser(http), orgId, manage: true, ct);
             return Results.Ok(new
             {
                 enabled = org.SsoEnabled,
+                protocol = org.SsoProtocol ?? "oidc",
+                // What to give a SAML identity provider, and what it gave us.
+                saml = new
+                {
+                    entityId = saml.EntityId(http, org.Id),
+                    acsUrl = saml.AcsUrl(http, org.Id),
+                    metadataUrl = saml.MetadataUrl(http, org.Id),
+                    idpEntityId = org.SamlEntityId,
+                    idpSsoUrl = org.SamlSsoUrl,
+                    idpMetadataUrl = org.SamlMetadataUrl,
+                    certificates = SamlService.Certificates(org).Select(c => new
+                    {
+                        subject = c.Subject, fingerprint = SamlService.Fingerprint(c), notAfter = c.NotAfter.ToUniversalTime(),
+                        expired = c.NotAfter.ToUniversalTime() < DateTime.UtcNow,
+                    }),
+                },
                 issuer = org.SsoIssuer,
                 clientId = org.SsoClientId,
                 hasSecret = !string.IsNullOrEmpty(org.SsoClientSecretProtected),
@@ -264,10 +307,21 @@ public static class AccountApi
             });
         });
 
-        orgs.MapPut("/{orgId}/sso", async (string orgId, SsoBody b, HttpContext http, AccountService accounts, SsoService sso, CancellationToken ct) =>
+        orgs.MapPut("/{orgId}/sso", async (string orgId, SsoBody b, HttpContext http, AccountService accounts, SsoService sso, SamlService saml, CancellationToken ct) =>
         {
             var who = RequireUser(http);
             await accounts.RequireMemberAsync(who, orgId, manage: true, ct);
+            if (string.Equals(b.Protocol, SamlService.Protocol, StringComparison.OrdinalIgnoreCase))
+            {
+                // New metadata (pasted, or read from its URL) replaces the provider; none keeps the one set up already.
+                var fromUrl = string.IsNullOrWhiteSpace(b.Metadata) && !string.IsNullOrWhiteSpace(b.MetadataUrl);
+                var idp = string.IsNullOrWhiteSpace(b.Metadata) && !fromUrl ? null : await saml.ReadMetadataAsync(b.Metadata, b.MetadataUrl, ct);
+                return Results.Ok(await accounts.SetSamlAsync(who, orgId, idp, fromUrl ? b.MetadataUrl!.Trim() : null, b.Domains,
+                    b.Enforced ?? false, b.DefaultRole, ct));
+            }
+
+            if (b.Protocol is { Length: > 0 } protocol && !protocol.Equals("oidc", StringComparison.OrdinalIgnoreCase))
+                throw new ApiError(422, "invalid", "The protocol is oidc or saml.");
             if (string.IsNullOrWhiteSpace(b.Issuer) || string.IsNullOrWhiteSpace(b.ClientId))
                 throw new ApiError(422, "invalid", "The issuer URL and client ID are required.");
             await sso.DiscoverAsync(b.Issuer, ct); // Fails early if the issuer is wrong or unreachable.
@@ -284,7 +338,7 @@ public static class AccountApi
         // ---------------------------------------------------------------- Local email outbox
         if (app.Environment.IsDevelopment())
         {
-            app.MapGet("/dev/outbox", (EmailSender email) =>
+            app.MapGet("/dev/outbox", (EmailSender email, Auth.SmsOutbox sms) =>
             {
                 var sb = new StringBuilder("<!DOCTYPE html><html lang=en><meta charset=utf-8><script src=\"/icons.js\"></script><script src=\"/theme.js\"></script>")
                     .Append("<meta name=viewport content=\"width=device-width, initial-scale=1\"><title>Outbox · Anchorbase</title>")
@@ -302,6 +356,13 @@ public static class AccountApi
                         .Append(WebUtility.HtmlEncode(m.Text)).Append("</pre>");
                     if (m.Link is not null) sb.Append("<a href=\"").Append(WebUtility.HtmlEncode(m.Link)).Append("\">Open the link</a>");
                     sb.Append("</article>");
+                }
+
+                // Codes app users sign in with by phone, while the SMS provider is the outbox.
+                foreach (var m in sms.Recent)
+                {
+                    sb.Append("<article><strong>Text message</strong><br><small>To ").Append(WebUtility.HtmlEncode(m.To)).Append(" · ")
+                        .Append(Clock.Format(m.At)).Append("</small><pre>").Append(WebUtility.HtmlEncode(m.Text)).Append("</pre></article>");
                 }
 
                 return Results.Content(sb.Append("</main>").ToString(), "text/html; charset=utf-8");

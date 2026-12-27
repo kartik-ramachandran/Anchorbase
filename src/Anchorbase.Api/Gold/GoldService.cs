@@ -10,13 +10,21 @@ using Microsoft.EntityFrameworkCore;
 
 namespace Anchorbase.Api.Gold;
 
-/// <summary>What a gold table is: one source table, grouped by some fields (and optionally a date bucket), with measures.</summary>
+/// <summary>
+/// What a gold table is: one source table, grouped by some fields (and optionally a date bucket), with measures. Joins
+/// bring in the tables the source's rows refer to: a join on "customer" to "customers" makes every customers field
+/// usable as "customer.region", "customer.tier" and so on, in groupBy, where and measures.
+/// </summary>
 public sealed record GoldDefinition(
     string Source,
     IReadOnlyList<string>? GroupBy,
     GoldBucket? Bucket,
     Dictionary<string, JsonNode?>? Where,
-    IReadOnlyList<GoldMeasure> Measures);
+    IReadOnlyList<GoldMeasure> Measures,
+    IReadOnlyList<GoldJoin>? Joins = null);
+
+/// <summary>A reference field of the source table (holding a row's id) and the table it points to.</summary>
+public sealed record GoldJoin(string Field, string Table);
 
 /// <summary>Groups by a date or date-time field cut to a day, month or year: valued_at by month gives valued_at_month = "2026-03".</summary>
 public sealed record GoldBucket(string Field, string Grain);
@@ -51,11 +59,15 @@ public sealed partial class GoldService(AnchorDb db, ProjectWriter writer)
 
     // ---------------------------------------------------------------- Defining
 
+    /// <summary>Reading a gold table needs read access to its source and to every table it joins.</summary>
+    public static bool Readable(Principal principal, GoldView v) =>
+        principal.CanRead(v.Source) && (Json.Read<GoldDefinition>(v.DefinitionJson).Joins ?? []).All(j => principal.CanRead(j.Table));
+
     public async Task<IReadOnlyList<GoldViewDto>> ListAsync(Principal principal, string projectId, CancellationToken ct)
     {
         var head = await HeadAsync(projectId, ct);
         return (await db.GoldViews.AsNoTracking().Where(v => v.ProjectId == projectId).OrderBy(v => v.Name).ToListAsync(ct))
-            .Where(v => principal.CanRead(v.Source))
+            .Where(v => Readable(principal, v))
             .Select(v => GoldViewDto.From(v, head)).ToList();
     }
 
@@ -71,7 +83,22 @@ public sealed partial class GoldService(AnchorDb db, ProjectWriter writer)
         {
             var source = await scope.TableAsync(definition.Source, ct)
                          ?? throw new ApiError(422, "invalid", $"No table '{definition.Source}' to build '{name}' from.");
-            var clean = Check(definition, Json.Read<List<FieldDef>>(source.FieldsJson));
+            var fields = Json.Read<List<FieldDef>>(source.FieldsJson);
+            var joins = new List<GoldJoin>();
+            foreach (var j in definition.Joins ?? [])
+            {
+                if (fields.FirstOrDefault(f => f.Name == j.Field) is null)
+                    throw new ApiError(422, "invalid", $"'{definition.Source}' has no field '{j.Field}' to join on.");
+                if (joins.Any(x => x.Field == j.Field)) throw new ApiError(422, "invalid", $"'{j.Field}' is joined twice.");
+                var target = await scope.TableAsync(j.Table, ct) ?? throw new ApiError(422, "invalid", $"No table '{j.Table}' to join.");
+                // Each of the joined table's fields, under the join's name.
+                fields.AddRange(Json.Read<List<FieldDef>>(target.FieldsJson).Select(f => f with { Name = $"{j.Field}.{f.Name}", Required = false }));
+                fields.Add(new FieldDef($"{j.Field}.id", "string"));
+                joins.Add(new GoldJoin(j.Field, target.Name));
+            }
+
+            if (joins.Count > 4) throw new ApiError(422, "invalid", "A gold table joins at most four tables.");
+            var clean = Check(definition, fields) with { Joins = joins.Count == 0 ? null : joins };
             if (await scope.Db.GoldViews.AnyAsync(v => v.ProjectId == projectId && v.Name == name, ct))
                 throw new ApiError(409, "exists", $"A gold table named '{name}' already exists. Drop it first to change it.");
             var view = new GoldView
@@ -329,9 +356,26 @@ public sealed partial class GoldService(AnchorDb db, ProjectWriter writer)
 
         var d = Json.Read<GoldDefinition>(view.DefinitionJson);
 
+        // A joined gold table is worked out again, in the database, when its source or a joined table changed: a change
+        // to one customer can move many invoices between groups. Otherwise it is simply up to date at the head.
+        var rebuild = view.LastSeq == 0;
+        if (d.Joins is { Count: > 0 } joins && !rebuild)
+        {
+            var tables = joins.Select(j => j.Table).Append(d.Source).Distinct().ToList();
+            rebuild = await db.AuditEntries.AnyAsync(e => e.ProjectId == projectId && e.Seq > view.LastSeq && e.Seq <= head
+                                                          && tables.Contains(e.Collection!) && e.Action.StartsWith("record."), ct);
+            if (!rebuild)
+            {
+                view.LastSeq = head;
+                view.LastHash = scope.Project.LastAuditHash;
+                view.BuiltAt = Clock.Now();
+                return (true, GoldViewDto.From(view, head));
+            }
+        }
+
         // The first build starts from the rows as they stand at the head (in the database, on PostgreSQL), not by
         // replaying all history: as exact, and it also covers rows loaded before the audit log saw them.
-        if (view.LastSeq == 0)
+        if (rebuild)
         {
             await db.GoldRows.Where(r => r.ProjectId == projectId && r.View == name).ExecuteDeleteAsync(ct);
             var groups = await LiveGroupsAsync(db, projectId, d, ct);
@@ -431,7 +475,7 @@ public sealed partial class GoldService(AnchorDb db, ProjectWriter writer)
     {
         var view = await db.GoldViews.AsNoTracking().SingleOrDefaultAsync(v => v.ProjectId == projectId && v.Name == name, ct)
                    ?? throw new ApiError(404, "not_found", $"No gold table '{name}'.");
-        if (!forSharing && !principal.CanRead(view.Source)) throw new ApiError(403, "forbidden", $"Reading '{name}' needs read access to '{view.Source}'.");
+        if (!forSharing && !Readable(principal, view)) throw new ApiError(403, "forbidden", $"Reading '{name}' needs read access to '{view.Source}' and the tables it joins.");
         if (refresh && view.LastSeq < await HeadAsync(projectId, ct))
         {
             await RefreshAsync(projectId, name, ct);
@@ -448,9 +492,9 @@ public sealed partial class GoldService(AnchorDb db, ProjectWriter writer)
         var list = rows.ToList();
         if (!string.IsNullOrWhiteSpace(order))
         {
-            var parts = order.Split('.');
-            var field = parts[0];
-            var desc = parts.Length > 1 && parts[1].Equals("desc", StringComparison.OrdinalIgnoreCase);
+            // A column, optionally .desc or .asc; joined columns have a dot of their own (customer.region.desc).
+            var desc = order.EndsWith(".desc", StringComparison.OrdinalIgnoreCase);
+            var field = desc || order.EndsWith(".asc", StringComparison.OrdinalIgnoreCase) ? order[..order.LastIndexOf('.')] : order;
             var cmp = Comparer<JsonObject>.Create((a, b) =>
             {
                 var (x, y) = (a[field], b[field]);
@@ -473,7 +517,7 @@ public sealed partial class GoldService(AnchorDb db, ProjectWriter writer)
     {
         var view = await db.GoldViews.AsNoTracking().SingleOrDefaultAsync(v => v.ProjectId == projectId && v.Name == name, ct)
                    ?? throw new ApiError(404, "not_found", $"No gold table '{name}'.");
-        if (!principal.CanRead(view.Source)) throw new ApiError(403, "forbidden", $"Checking '{name}' needs read access to '{view.Source}'.");
+        if (!Readable(principal, view)) throw new ApiError(403, "forbidden", $"Checking '{name}' needs read access to '{view.Source}' and the tables it joins.");
         var d = Json.Read<GoldDefinition>(view.DefinitionJson);
         var problems = new List<string>();
 

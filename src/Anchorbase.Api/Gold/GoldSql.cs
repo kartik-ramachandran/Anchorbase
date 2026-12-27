@@ -151,26 +151,101 @@ public sealed partial class GoldService
         return a;
     }
 
+    // ---------------------------------------------------------------- Joins
+
+    /// <summary>
+    /// A joined row's fields under the join's name ('customer.region'), and its id as 'customer.id', to merge into the
+    /// source row: SQL over the source row src0.d and the joined row's JSONB <paramref name="j"/>.
+    /// </summary>
+    private static string JoinedFields(GoldJoin join, string j) =>
+        $"COALESCE((SELECT jsonb_object_agg({Lit(join.Field + ".")} || e.key, e.value) FROM jsonb_each({j}) AS e), '{{}}'::jsonb)"
+        + $" || jsonb_build_object({Lit(join.Field + ".id")}, CASE WHEN {j} IS NULL THEN NULL ELSE src0.d ->> {Lit(join.Field)} END)";
+
+    /// <summary>The live rows of the source with each joined table's row merged in, as JSONB.</summary>
+    private static string LiveJoinedSql(GoldDefinition d)
+    {
+        var sql = new StringBuilder("SELECT src0.d");
+        for (var i = 0; i < d.Joins!.Count; i++) sql.Append(" || ").Append(JoinedFields(d.Joins[i], $"j{i}.\"DataJson\""));
+        sql.Append(" FROM (SELECT \"DataJson\" AS d FROM \"Records\" WHERE \"ProjectId\" = @r0 AND \"Collection\" = @r1 AND NOT \"Deleted\") AS src0");
+        for (var i = 0; i < d.Joins.Count; i++)
+            sql.Append($" LEFT JOIN \"Records\" AS j{i} ON j{i}.\"ProjectId\" = @r0 AND j{i}.\"Collection\" = {Lit(d.Joins[i].Table)} AND NOT j{i}.\"Deleted\" AND j{i}.\"Id\" = src0.d ->> {Lit(d.Joins[i].Field)}");
+        return sql.ToString();
+    }
+
+    /// <summary>The same from the audit chain alone, up to a sequence number: each table's rows as they then stood.</summary>
+    private static string ChainJoinedSql(GoldDefinition d)
+    {
+        var tables = string.Join(", ", d.Joins!.Select(j => Lit(j.Table)).Append(Lit(d.Source)).Distinct());
+        var sql = new StringBuilder(
+            "WITH st AS (SELECT DISTINCT ON (\"Collection\", \"RecordId\") \"Collection\" AS c, \"RecordId\" AS id, CAST(\"AfterJson\" AS jsonb) AS d " +
+            $"FROM \"AuditEntries\" WHERE \"ProjectId\" = @r0 AND \"Collection\" IN ({tables}) AND \"Seq\" <= @r2 AND \"Action\" LIKE 'record.%' " +
+            "ORDER BY \"Collection\", \"RecordId\", \"Seq\" DESC) SELECT src0.d");
+        for (var i = 0; i < d.Joins.Count; i++) sql.Append(" || ").Append(JoinedFields(d.Joins[i], $"j{i}.d"));
+        sql.Append(" FROM st AS src0");
+        for (var i = 0; i < d.Joins.Count; i++)
+            sql.Append($" LEFT JOIN st AS j{i} ON j{i}.c = {Lit(d.Joins[i].Table)} AND j{i}.d IS NOT NULL AND j{i}.id = src0.d ->> {Lit(d.Joins[i].Field)}");
+        sql.Append(" WHERE src0.c = @r1 AND src0.d IS NOT NULL");
+        return sql.ToString();
+    }
+
+    /// <summary>Source rows with their joined rows merged in, in memory (SQLite).</summary>
+    private static IEnumerable<JsonObject> Joined(GoldDefinition d, IEnumerable<JsonObject> rows, IReadOnlyDictionary<string, Dictionary<string, JsonObject>> tables)
+    {
+        foreach (var row in rows)
+        {
+            if (d.Joins is not { Count: > 0 })
+            {
+                yield return row;
+                continue;
+            }
+
+            var merged = (JsonObject)row.DeepClone();
+            foreach (var j in d.Joins)
+            {
+                var id = row[j.Field] is JsonValue v && v.TryGetValue<string>(out var s) ? s : row[j.Field]?.ToJsonString();
+                if (id is null || !tables[j.Table].TryGetValue(id, out var other)) continue;
+                foreach (var (k, value) in other) merged[$"{j.Field}.{k}"] = value?.DeepClone();
+                merged[$"{j.Field}.id"] = id;
+            }
+
+            yield return merged;
+        }
+    }
+
+    private static JsonObject RowOf(string json) => JsonNode.Parse(json)!.AsObject();
+
+    // ---------------------------------------------------------------- Groups
+
     /// <summary>The live rows' groups, worked out wherever the database can do it best.</summary>
     private static async Task<Dictionary<string, (JsonObject Key, Totals Totals)>> LiveGroupsAsync(
         AnchorDb db, string projectId, GoldDefinition d, CancellationToken ct, IReadOnlyCollection<JsonObject>? only = null)
     {
-        if (db.Database.IsNpgsql()) return await AggregateSqlAsync(db, d, LiveRowsSql, [projectId, d.Source], ct, only);
+        var joined = d.Joins is { Count: > 0 };
+        if (db.Database.IsNpgsql()) return await AggregateSqlAsync(db, d, joined ? LiveJoinedSql(d) : LiveRowsSql, [projectId, d.Source], ct, only);
         var live = await db.Records.AsNoTracking().Where(r => r.ProjectId == projectId && r.Collection == d.Source && !r.Deleted)
             .Select(r => r.DataJson!).ToListAsync(ct);
-        return Aggregate(d, live.Select(j => JsonNode.Parse(j)!.AsObject()));
+        if (!joined) return Aggregate(d, live.Select(RowOf));
+        var names = d.Joins!.Select(j => j.Table).Distinct().ToList();
+        var others = (await db.Records.AsNoTracking().Where(r => r.ProjectId == projectId && names.Contains(r.Collection) && !r.Deleted)
+                .Select(r => new { r.Collection, r.Id, r.DataJson }).ToListAsync(ct))
+            .GroupBy(r => r.Collection).ToDictionary(g => g.Key, g => g.ToDictionary(r => r.Id, r => RowOf(r.DataJson!)));
+        foreach (var n in names) others.TryAdd(n, []);
+        return Aggregate(d, Joined(d, live.Select(RowOf), others));
     }
 
     /// <summary>The groups the audit chain alone gives, up to a sequence number.</summary>
     private static async Task<Dictionary<string, (JsonObject Key, Totals Totals)>> ChainGroupsAsync(
         AnchorDb db, string projectId, GoldDefinition d, long upTo, CancellationToken ct)
     {
-        if (db.Database.IsNpgsql()) return await AggregateSqlAsync(db, d, ChainRowsSql, [projectId, d.Source, upTo], ct);
-        var states = new Dictionary<string, string?>(StringComparer.Ordinal);
+        var joined = d.Joins is { Count: > 0 };
+        if (db.Database.IsNpgsql()) return await AggregateSqlAsync(db, d, joined ? ChainJoinedSql(d) : ChainRowsSql, [projectId, d.Source, upTo], ct);
+        var tables = (d.Joins ?? []).Select(j => j.Table).Append(d.Source).Distinct().ToList();
+        var states = tables.ToDictionary(t => t, _ => new Dictionary<string, string?>(StringComparer.Ordinal));
         await foreach (var e in db.AuditEntries.AsNoTracking()
-                           .Where(e => e.ProjectId == projectId && e.Collection == d.Source && e.Seq <= upTo && e.Action.StartsWith("record."))
-                           .OrderBy(e => e.Seq).Select(e => new { e.RecordId, e.AfterJson }).AsAsyncEnumerable().WithCancellation(ct))
-            states[e.RecordId!] = e.AfterJson;
-        return Aggregate(d, states.Values.OfType<string>().Select(j => JsonNode.Parse(j)!.AsObject()));
+                           .Where(e => e.ProjectId == projectId && tables.Contains(e.Collection!) && e.Seq <= upTo && e.Action.StartsWith("record."))
+                           .OrderBy(e => e.Seq).Select(e => new { e.Collection, e.RecordId, e.AfterJson }).AsAsyncEnumerable().WithCancellation(ct))
+            states[e.Collection!][e.RecordId!] = e.AfterJson;
+        var others = tables.ToDictionary(t => t, t => states[t].Where(kv => kv.Value is not null).ToDictionary(kv => kv.Key, kv => RowOf(kv.Value!)));
+        return Aggregate(d, Joined(d, states[d.Source].Values.OfType<string>().Select(RowOf), others));
     }
 }

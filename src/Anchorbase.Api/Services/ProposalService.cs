@@ -11,7 +11,8 @@ namespace Anchorbase.Api.Services;
 /// The approval gate. Only an owner key can decide a proposal, and an agent key never can, so
 /// every agent change that needs approval has a person behind it in the audit log.
 /// </summary>
-public sealed class ProposalService(AnchorDb db, ProjectWriter writer, Streams.StreamSignals signals, Functions.JobService jobs, Functions.JobRunner runner)
+public sealed class ProposalService(AnchorDb db, ProjectWriter writer, Streams.StreamSignals signals, Functions.JobService jobs, Functions.JobRunner runner, SchemaProposals schema,
+    Storage.StorageService storage)
 {
     public sealed record Decision(ProposalDto Proposal, WriteOutcome? Outcome);
 
@@ -56,6 +57,21 @@ public sealed class ProposalService(AnchorDb db, ProjectWriter writer, Streams.S
     public async Task<Decision> ApproveAsync(Principal approver, string projectId, string proposalId, string? note, CancellationToken ct, JsonObject? edits = null)
     {
         RequireOwner(approver);
+        // A change to the tables themselves is applied by the schema code, as the person who approved it.
+        var op = await db.Proposals.AsNoTracking().Where(p => p.ProjectId == projectId && p.Id == proposalId).Select(p => p.Operation).FirstOrDefaultAsync(ct);
+        if (op is not null && op.StartsWith(SchemaProposals.Prefix, StringComparison.Ordinal))
+        {
+            if (edits is { Count: > 0 }) throw new ApiError(422, "invalid", "A schema change cannot be edited when approving. Reject it and ask for what you want.");
+            return await schema.ApproveAsync(approver, projectId, proposalId, note, ct);
+        }
+
+        // A held upload or file delete: applied by storage, as the person who approved it.
+        if (op is "upload" or "delete_file")
+        {
+            if (edits is { Count: > 0 }) throw new ApiError(422, "invalid", "A file change cannot be edited when approving.");
+            return await storage.ApproveHeldAsync(approver, projectId, proposalId, note, ct);
+        }
+
         string? published = null;
         var decision = await writer.WriteAsync(projectId, async scope =>
         {
@@ -126,6 +142,18 @@ public sealed class ProposalService(AnchorDb db, ProjectWriter writer, Streams.S
     private async Task<(Decision Decision, string? Topic)> ApproveInScopeAsync(
         WriteScope scope, Principal approver, Proposal proposal, string? note, JsonObject? edits, CancellationToken ct)
     {
+        var others = await GateAsync(scope, approver, proposal, note, ct);
+        if (others is null) return (new Decision(ProposalDto.From(proposal), null), null);
+        return await ApplyApprovedAsync(scope, approver, proposal, note, edits, others, ct);
+    }
+
+    /// <summary>
+    /// The checks every approval passes: not the proposer's own, people only or a strong sign-in where the project says so,
+    /// not expired. With two people required, the first approval is recorded and null comes back: nothing to apply yet.
+    /// Otherwise, the names of earlier approvers (for the log), or "".
+    /// </summary>
+    internal static async Task<string?> GateAsync(WriteScope scope, Principal approver, Proposal proposal, string? note, CancellationToken ct)
+    {
         // Four eyes: whoever asked for a change cannot also be the one who lets it through.
         if (proposal.ProposedBy == approver.KeyId)
             throw new ApiError(403, "own_proposal", "You proposed this change, so someone else must approve it.");
@@ -147,10 +175,15 @@ public sealed class ProposalService(AnchorDb db, ProjectWriter writer, Streams.S
             proposal.ApprovalsJson = approvals.ToJsonString();
             scope.Audit(approver.Actor, "proposal.endorsed", proposal.Collection, proposal.RecordId,
                 detail: $"{proposal.Id}: approval {approvals.Count} of {proposal.RequiredApprovals}" + (note is null ? "" : $": {note}"));
-            return (new Decision(ProposalDto.From(proposal), null), null);
+            return null;
         }
 
-        var others = approvals.Count == 0 ? "" : $", after {string.Join(", ", approvals.Select(a => a?["name"]?.GetValue<string>()))}";
+        return approvals.Count == 0 ? "" : $", after {string.Join(", ", approvals.Select(a => a?["name"]?.GetValue<string>()))}";
+    }
+
+    private async Task<(Decision Decision, string? Topic)> ApplyApprovedAsync(
+        WriteScope scope, Principal approver, Proposal proposal, string? note, JsonObject? edits, string others, CancellationToken ct)
+    {
         if (proposal.Operation == "publish")
             return (new Decision(ProposalDto.From(proposal), null), await PublishHeldAsync(scope, proposal, approver, note, ct));
 
@@ -306,10 +339,10 @@ public sealed class ProposalService(AnchorDb db, ProjectWriter writer, Streams.S
         return topic;
     }
 
-    public Task<Decision> RejectAsync(Principal approver, string projectId, string proposalId, string? note, CancellationToken ct)
+    public async Task<Decision> RejectAsync(Principal approver, string projectId, string proposalId, string? note, CancellationToken ct)
     {
         RequireOwner(approver);
-        return writer.WriteAsync(projectId, async scope =>
+        var (decision, rejected) = await writer.WriteAsync(projectId, async scope =>
         {
             var proposal = await LoadPendingAsync(scope, proposalId, ct);
             // Rejecting part of a change set rejects the set: what is left would not be what the agent asked for.
@@ -325,13 +358,16 @@ public sealed class ProposalService(AnchorDb db, ProjectWriter writer, Streams.S
             }
 
             if (members.Count > 1) scope.Audit(approver.Actor, "changeset.rejected", detail: proposal.ChangeSetId + (note is null ? "" : $": {note}"));
-            return new Decision(ProposalDto.From(proposal), null);
+            return (new Decision(ProposalDto.From(proposal), null), proposal);
         }, ct);
+        await storage.ForgetHeldAsync(projectId, rejected); // A rejected upload's held content goes.
+        return decision;
     }
 
     /// <summary>The agent that proposed a change takes it back before anyone decides it.</summary>
-    public Task<Decision> WithdrawAsync(Principal proposer, string projectId, string proposalId, CancellationToken ct) =>
-        writer.WriteAsync(projectId, async scope =>
+    public async Task<Decision> WithdrawAsync(Principal proposer, string projectId, string proposalId, CancellationToken ct)
+    {
+        var (decision, withdrawn) = await writer.WriteAsync(projectId, async scope =>
         {
             var proposal = await LoadPendingAsync(scope, proposalId, ct);
             if (proposal.ProposedBy != proposer.KeyId && !proposer.IsOwner)
@@ -339,15 +375,18 @@ public sealed class ProposalService(AnchorDb db, ProjectWriter writer, Streams.S
             Decide(proposal, proposer, "Withdrawn by the agent that proposed it.");
             proposal.Status = ProposalStatus.Rejected;
             scope.Audit(proposer.Actor, "proposal.withdrawn", proposal.Collection, proposal.RecordId, detail: proposal.Id);
-            return new Decision(ProposalDto.From(proposal), null);
+            return (new Decision(ProposalDto.From(proposal), null), proposal);
         }, ct);
+        await storage.ForgetHeldAsync(projectId, withdrawn);
+        return decision;
+    }
 
     private static void RequireOwner(Principal p)
     {
         if (!p.CanApprove) throw new ApiError(403, "forbidden", "You cannot decide proposals in this project. Agents can never approve.");
     }
 
-    private static async Task<Proposal> LoadPendingAsync(WriteScope scope, string id, CancellationToken ct)
+    internal static async Task<Proposal> LoadPendingAsync(WriteScope scope, string id, CancellationToken ct)
     {
         var proposal = await scope.Db.Proposals.SingleOrDefaultAsync(p => p.ProjectId == scope.Project.Id && p.Id == id, ct)
             ?? throw new ApiError(404, "not_found", $"No proposal '{id}'.");
@@ -356,7 +395,7 @@ public sealed class ProposalService(AnchorDb db, ProjectWriter writer, Streams.S
         return proposal;
     }
 
-    private static void Decide(Proposal proposal, Principal approver, string? note)
+    internal static void Decide(Proposal proposal, Principal approver, string? note)
     {
         proposal.DecidedBy = approver.Name;
         proposal.DecidedAt = Clock.Now();

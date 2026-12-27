@@ -10,21 +10,20 @@ Anchorbase is for teams whose business data is changed by AI agents. What it doe
 
 ## Working with data
 
-- **Typed tables as the store itself.** Rows are JSON documents today, with a typed copy kept in step.
-- **More SQL:** SQL for agents, limited to the tables they may read, and full SQL for owners that still goes through the audit log.
-- **Gold tables over joins,** and Delta or Iceberg tables in the lake.
-- **Moving very large projects between regions** as a stream, and taking the raw files of imports along.
-- **GraphQL subscriptions, aggregates and keyset cursors.**
+- **Typed tables as the store itself.** Rows are JSON documents today, with a typed copy (silver) kept in step in the same transaction. Making the typed tables the store means every read, filter, index, constraint, embedding, backup and move reading them instead, and moving existing projects over; it is a project of its own.
+- **Delta or Iceberg tables** in the lake, instead of Parquet files with JSON manifests.
+- **Gold tables that update by delta over joins.** Joined gold tables are worked out again when either table changes today.
+- **Moving a project without holding its writes** for the whole move.
 
 ## Agents
 
-- **Approval for file uploads.** Today an agent may either upload freely or not at all.
-- **Agents proposing schema changes** for a person to approve.
+- **Batched child lists in GraphQL** (`customer { invoicesCollection }` is one query per parent today), and old values on subscription updates.
+- **Held uploads that expire** cleaned up straight away rather than waiting in the blob store.
 
 ## Security and trust
 
 - **An independent security review** of the code and a running deployment, with its findings published.
-- **SAML single sign-on.** OpenID Connect works today.
+- **SAML extras:** encrypted assertions, signed requests, single logout and scheduled metadata refresh.
 - **Signed releases:** container images and binaries signed in CI, with provenance. The release workflow is written; it needs signing keys and a registry.
 
 ## Running it
@@ -32,8 +31,9 @@ Anchorbase is for teams whose business data is changed by AI agents. What it doe
 - **Creating database servers in the cloud** (Azure, AWS, Google Cloud) from Anchorbase, rather than registering servers made elsewhere, and moving a project between servers.
 - **A hosted demo** anyone can try without installing anything.
 - **One API shape everywhere** ([API notes](API-NOTES.md)), as a versioned change.
+- **Admin dashboard across regions:** today it shows the region it runs in.
 
 ## For developers
 
-- **Resumable uploads and image resizing.**
-- **Phone sign-in** for apps' users.
+- **Phone sign-in extras:** phone and password, removing a number, and more text message providers than Twilio.
+- **A CDN** in front of public files and transformed images.

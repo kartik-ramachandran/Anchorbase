@@ -235,7 +235,7 @@ public sealed class GovernanceService(AnchorDb db, ProjectWriter writer, SecretB
     /// <summary>The kill switch: every agent key in the project is refused until someone turns it off.</summary>
     public Task<GovernanceDto> PauseAgentsAsync(Principal p, string projectId, bool pause, CancellationToken ct)
     {
-        if (!p.IsOwner && !p.CanApprove) throw new ApiError(403, "forbidden", "Only people who approve changes can pause agents.");
+        if (!p.IsOwner && !p.CanApprove && p.Kind != PrincipalKind.Admin) throw new ApiError(403, "forbidden", "Only people who approve changes can pause agents.");
         return writer.WriteAsync(projectId, async scope =>
         {
             var g = await TrackedAsync(scope, ct);

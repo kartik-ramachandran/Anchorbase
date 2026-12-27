@@ -19,12 +19,14 @@ namespace Anchorbase.Api.Graph;
 /// <summary>
 /// GraphQL over HTTP. <c>POST /graphql/v1</c> with a project key (the path Supabase uses), or
 /// <c>POST /v1/projects/{id}/graphql</c> with a key or a signed-in session. Schemas are built from the project's
-/// tables for what the caller may read, and cached until the tables or the caller's access change.
+/// tables for what the caller may read, and cached until the tables or the caller's access change. A GET to either path
+/// opens a WebSocket for subscriptions (<see cref="GraphSockets"/>).
 /// </summary>
 public static class GraphApi
 {
     // Fields are resolved one after another, not in parallel: resolvers share the request's database context,
-    // which cannot run two queries at once.
+    // which cannot run two queries at once. A subscription runs like a query, once per change, with the change as its
+    // root value (GraphSockets does the subscribing).
     private static readonly DocumentExecuter Executer = new(
         new GraphQL.Execution.GraphQLDocumentBuilder(),
         new DocumentValidator(),
@@ -32,9 +34,10 @@ public static class GraphApi
         [
             new GraphQL.Execution.ExecutionStrategyRegistration(GraphQL.Execution.SerialExecutionStrategy.Instance, GraphQLParser.AST.OperationType.Query),
             new GraphQL.Execution.ExecutionStrategyRegistration(GraphQL.Execution.SerialExecutionStrategy.Instance, GraphQLParser.AST.OperationType.Mutation),
+            new GraphQL.Execution.ExecutionStrategyRegistration(GraphQL.Execution.SerialExecutionStrategy.Instance, GraphQLParser.AST.OperationType.Subscription),
         ]),
         []);
-    private static readonly GraphQLSerializer Serializer = new();
+    internal static readonly GraphQLSerializer Serializer = new();
 
     public static void MapGraphQL(this WebApplication app)
     {
@@ -52,6 +55,10 @@ public static class GraphApi
             var access = await Access.ForProjectAsync(http, db, opt.Value, projectId);
             await RunAsync(http, access, db, cache);
         });
+
+        // Subscriptions, over a WebSocket (graphql-transport-ws).
+        app.MapGet("/graphql/v1", (HttpContext http) => GraphSockets.RunAsync(http, null));
+        app.MapGet("/v1/projects/{projectId}/graphql", (string projectId, HttpContext http) => GraphSockets.RunAsync(http, projectId));
     }
 
     private static async Task RunAsync(HttpContext http, ProjectAccess access, AnchorDb db, IMemoryCache cache)
@@ -87,13 +94,25 @@ public static class GraphApi
         Inputs? variables, string? operationName, CancellationToken ct)
     {
         var schema = await SchemaAsync(access, db, cache, ct);
-        return await Executer.ExecuteAsync(o =>
+        return await ExecuteDocumentAsync(schema, query, null, operationName, variables, null, access.Principal, access.Project.Id, services, ct);
+    }
+
+    /// <summary>
+    /// Runs a query (from its text, or a document already parsed) against a schema as this caller. <paramref name="root"/> is
+    /// the root value: for a subscription, the change being sent, or a probe that reads what was subscribed to.
+    /// </summary>
+    internal static Task<ExecutionResult> ExecuteDocumentAsync(ISchema schema, string? query, GraphQLParser.AST.GraphQLDocument? document,
+        string? operationName, Inputs? variables, object? root, Principal principal, string projectId, IServiceProvider services, CancellationToken ct)
+    {
+        return Executer.ExecuteAsync(o =>
         {
             o.Schema = schema;
-            o.Query = query;
+            if (document is not null) o.Document = document;
+            else o.Query = query;
             o.OperationName = operationName;
             o.Variables = variables;
-            o.UserContext = new Dictionary<string, object?> { ["anchorbase"] = new GraphContext(access.Principal, access.Project.Id, services) };
+            o.Root = root;
+            o.UserContext = new Dictionary<string, object?> { ["anchorbase"] = new GraphContext(principal, projectId, services) };
             o.RequestServices = services;
             o.CancellationToken = ct;
             // Guard against queries that are too deep or too big to answer cheaply.
@@ -109,13 +128,16 @@ public static class GraphApi
         });
     }
 
+    /// <summary>What a caller's schema depends on: kind, role and grants. A live subscription stops when it changes.</summary>
+    internal static string AccessPrint(Principal p) =>
+        $"{p.Kind}|{p.ProjectRole}|{p.IsOwner}|{Json.Write(p.Grants)}";
+
     /// <summary>The schema for this project and this caller's access, cached by a fingerprint of both.</summary>
-    private static async Task<ISchema> SchemaAsync(ProjectAccess access, AnchorDb db, IMemoryCache cache, CancellationToken ct)
+    internal static async Task<ISchema> SchemaAsync(ProjectAccess access, AnchorDb db, IMemoryCache cache, CancellationToken ct)
     {
         var collections = await db.Collections.AsNoTracking().Where(c => c.ProjectId == access.Project.Id).ToListAsync(ct);
         var p = access.Principal;
-        var fingerprint = new StringBuilder(access.Project.Id).Append('|').Append(p.Kind).Append('|').Append(p.ProjectRole)
-            .Append('|').Append(p.IsOwner).Append('|').Append(Json.Write(p.Grants));
+        var fingerprint = new StringBuilder(access.Project.Id).Append('|').Append(AccessPrint(p));
         foreach (var c in collections.OrderBy(c => c.Name, StringComparer.Ordinal))
             fingerprint.Append('|').Append(c.Name).Append(':').Append(c.FieldsJson).Append(':').Append(c.Description);
         var key = "graphql:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(fingerprint.ToString())));

@@ -13,11 +13,13 @@ namespace Anchorbase.Api.Security;
 /// </summary>
 public static partial class Cors
 {
-    public const string AllowHeaders = "authorization, content-type, apikey, x-api-key, prefer, range, if-match, x-client-info, idempotency-key";
-    public const string ExposeHeaders = "content-range, etag, location, retry-after, x-anchorbase-sha256, anchorbase-region-endpoint";
+    public const string AllowHeaders = "authorization, content-type, apikey, x-api-key, prefer, range, if-match, x-client-info, idempotency-key, "
+        + "tus-resumable, upload-length, upload-metadata, upload-offset, x-upsert, x-http-method-override";
+    public const string ExposeHeaders = "content-range, etag, location, retry-after, x-anchorbase-sha256, anchorbase-region-endpoint, "
+        + "tus-resumable, tus-version, tus-extension, tus-max-size, upload-offset, upload-length, upload-metadata, upload-expires";
     public const string AllowMethods = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
 
-    [GeneratedRegex(@"^/(?:v1/projects|storage/v1/(?:public|signed))/(prj_[A-Za-z0-9]+)(?:/|$)")]
+    [GeneratedRegex(@"^/(?:v1/projects|storage/v1/(?:public|signed|render/image/(?:public|signed|authenticated)))/(prj_[A-Za-z0-9]+)(?:/|$)")]
     private static partial Regex ProjectPath();
 
     [GeneratedRegex(@"^https?://[a-z0-9.\-]+(:\d{1,5})?$")]

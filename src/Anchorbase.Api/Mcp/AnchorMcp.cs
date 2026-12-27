@@ -101,6 +101,34 @@ public static class AnchorMcp
               "dryRun":{"type":"boolean"}},
              "required":["reason","changes"]}
             """),
+        Tool("run_sql",
+            "Read with PostgreSQL SQL (SELECT, WITH, joins, aggregates, window functions) over the tables you may read, by their silver names " +
+            "(\"sales.orders\" is sales__orders). You see exactly what your grants allow: hidden fields are left out, masked ones show •••, and only " +
+            "rows your grant allows are there. Reading only: send changes with submit_change. Needs PostgreSQL with silver on.", true,
+            """
+            {"type":"object","properties":{
+              "query":{"type":"string","description":"One or more SQL queries, separated by semicolons."},
+              "maxRows":{"type":"integer","default":200}},
+             "required":["query"]}
+            """),
+        Tool("propose_schema_change",
+            "Ask for a change to the tables themselves: a new table, a field added, changed or dropped, or an index. Nothing changes until a project admin approves it; " +
+            "list_my_proposals shows what happened. Needs a grant with schema: true (on \"*\" for a new table). Dropping a table is left to people.", false,
+            """
+            {"type":"object","properties":{
+              "operation":{"type":"string","enum":["create_table","add_field","change_field","drop_field","create_index"]},
+              "table":{"type":"string","description":"The table to change (not for create_table)."},
+              "name":{"type":"string","description":"create_table: the new table's name."},
+              "description":{"type":"string","description":"create_table: what the table holds."},
+              "fields":{"type":"array","items":{"type":"object"},"description":"create_table: its fields, e.g. [{\"name\":\"total\",\"type\":\"number\",\"required\":true}]."},
+              "field":{"type":"object","description":"add_field: the field, e.g. {\"name\":\"due_date\",\"type\":\"date\"}."},
+              "fieldName":{"type":"string","description":"change_field and drop_field: the field's name."},
+              "change":{"type":"object","description":"change_field: what to change, e.g. {\"required\":true} or {\"name\":\"amount_due\"}."},
+              "indexFields":{"type":"array","items":{"type":"string"},"description":"create_index: one to four fields."},
+              "unique":{"type":"boolean","description":"create_index: no two rows may share these values."},
+              "reason":{"type":"string","description":"Why the tables should change. Shown to the person who decides."}},
+             "required":["operation","reason"]}
+            """),
         Tool("comment_on_proposal", "Add a note to one of your proposals: answer a person's question about it, or add context. People's comments come back in list_my_proposals.", false,
             """{"type":"object","properties":{"id":{"type":"string"},"text":{"type":"string"}},"required":["id","text"]}"""),
         Tool("list_my_proposals", "Your proposals and what happened to them.", true,
@@ -269,6 +297,10 @@ public static class AnchorMcp
 
                 "submit_changes" => await SubmitSetAsync(principal, projectId, args, records, ct),
 
+                "run_sql" => await services.GetRequiredService<SqlEditor>().RunAsync(principal, projectId, Str(args, "query"), false,
+                    args.TryGetValue("maxRows", out var mr) && mr.ValueKind == System.Text.Json.JsonValueKind.Number ? mr.GetInt32() : 200, ct),
+                "propose_schema_change" => await services.GetRequiredService<SchemaProposals>().ProposeAsync(principal, projectId,
+                    System.Text.Json.JsonSerializer.Deserialize<SchemaProposalBody>(System.Text.Json.JsonSerializer.Serialize(args), Json.Web)!, ct),
                 "comment_on_proposal" => await services.GetRequiredService<ProposalService>().CommentAsync(principal, projectId, Str(args, "id"), Str(args, "text"), ct),
 
                 "list_my_proposals" => await services.GetRequiredService<ProposalService>()

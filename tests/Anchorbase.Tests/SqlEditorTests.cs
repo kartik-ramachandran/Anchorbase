@@ -91,8 +91,9 @@ public sealed class SqlEditorTests(TestHost host) : IClassFixture<TestHost>
         Assert.Equal(5, actions.Count(a => a == "record.created"));
         Assert.True((await (await p.Owner.GetAsync($"/v1/projects/{p.Id}/audit/verify")).Json())["valid"]!.GetValue<bool>());
 
-        // An agent key without access to every table cannot use SQL.
+        // An agent key held to some tables reads with SQL (AgentSqlTests), but cannot write with it.
         var agent = await host.CreateAgentAsync(p, new { name = "clerk", kind = "agent", grants = new[] { new { collection = "customers", read = true } } });
-        Assert.Equal(HttpStatusCode.Forbidden, (await agent.PostAsJsonAsync($"/v1/projects/{p.Id}/sql", new { query = "select 1" })).StatusCode);
+        var write = Assert.Single(await RunAsync(agent, p.Id, "delete from customers"))!;
+        Assert.Contains("submit_change", write["error"]!.GetValue<string>());
     }
 }

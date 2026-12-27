@@ -40,6 +40,13 @@ Font License 1.1; the full text is next to each font.
 - Geist Mono, copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font):
   [geist-mono-OFL.txt](src/Anchorbase.Api/wwwroot/fonts/geist-mono-OFL.txt)
 
+## SkiaSharp (image transformations)
+
+Images are resized on download with SkiaSharp (https://github.com/mono/SkiaSharp, MIT, copyright .NET Foundation and
+Contributors), a NuGet package. Its native library is built from Skia (BSD-3-Clause, copyright Google LLC) and the
+image libraries Skia uses (libjpeg-turbo, libpng, libwebp, zlib, among others). Their notices are in
+`THIRD-PARTY-NOTICES.txt` in the SkiaSharp native-asset NuGet packages.
+
 ## sucrase (TypeScript for edge functions)
 
 `src/Anchorbase.Api/Functions/Vendor/sucrase.min.js` strips TypeScript types from edge functions. It is a single-file

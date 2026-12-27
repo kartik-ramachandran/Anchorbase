@@ -510,6 +510,9 @@ public sealed class StoredFile
     public long Version { get; set; }
     public DateTime UpdatedAt { get; set; }
     public string UpdatedBy { get; set; } = "";
+
+    /// <summary>The Cache-Control header the file is served with, e.g. "max-age=3600". Null: none.</summary>
+    public string? CacheControl { get; set; }
 }
 
 // ---------------------------------------------------------------- Webhooks
@@ -587,6 +590,48 @@ public sealed class User
     public DateTime? LockedUntil { get; set; }
     public DateTime CreatedAt { get; set; }
     public DateTime? LastLoginAt { get; set; }
+
+    /// <summary>Set by the platform admin: the person cannot sign in, and their sessions stop working, until it is lifted.</summary>
+    public DateTime? SuspendedAt { get; set; }
+
+    public string? SuspendedReason { get; set; }
+}
+
+/// <summary>
+/// An agent's own PostgreSQL reader for SQL: a login role that can only read a schema of views made for it, one per
+/// table it may read, with its hidden fields left out, masked ones masked and its row filter applied. Rebuilt when its
+/// grants or the tables change (the fingerprint says what it was built from).
+/// </summary>
+public sealed class AgentSqlRole
+{
+    public string ProjectId { get; set; } = "";
+    public string KeyId { get; set; } = "";
+
+    /// <summary>The role's name, which is also the name of its schema of views.</summary>
+    public string Role { get; set; } = "";
+
+    public string PasswordProtected { get; set; } = "";
+    public string Fingerprint { get; set; } = "";
+    public DateTime BuiltAt { get; set; }
+}
+
+/// <summary>
+/// What the platform admin did, from the admin dashboard or with the admin key: suspending people, pausing agents,
+/// deleting or restoring projects, changing limits and servers. Kept in the control database.
+/// </summary>
+public sealed class PlatformAuditEntry
+{
+    public long Id { get; set; }
+    public DateTime At { get; set; }
+    public string ActorId { get; set; } = "";
+    public string ActorName { get; set; } = "";
+    public string Action { get; set; } = "";
+
+    /// <summary>What it was done to: a project, organisation, person or server.</summary>
+    public string? Target { get; set; }
+
+    public string? Detail { get; set; }
+    public string? Ip { get; set; }
 }
 
 /// <summary>A team. Owns projects; its members open them in the studio. Can sign its people in with SSO.</summary>
@@ -631,7 +676,27 @@ public sealed class Organization
     /// <summary>Role given to someone who signs in with SSO for the first time.</summary>
     public string SsoDefaultRole { get; set; } = OrgRoles.Member;
 
-    public bool SsoEnabled => !string.IsNullOrEmpty(SsoIssuer) && !string.IsNullOrEmpty(SsoClientId);
+    /// <summary>Which kind of identity provider signs people in: "oidc" (also when null) or "saml".</summary>
+    public string? SsoProtocol { get; set; }
+
+    /// <summary>SAML: the identity provider's entity id, the Issuer its responses must carry.</summary>
+    public string? SamlEntityId { get; set; }
+
+    /// <summary>SAML: where the browser is sent to sign in (the provider's HTTP-Redirect single sign-on URL).</summary>
+    public string? SamlSsoUrl { get; set; }
+
+    /// <summary>
+    /// SAML: the certificates whose keys may sign responses (base64 DER, comma separated; more than one while the
+    /// provider rotates its key). Only these are trusted; a certificate sent inside a response never is.
+    /// </summary>
+    public string? SamlCertificates { get; set; }
+
+    /// <summary>SAML: where the metadata was read from, if it came from a URL, so an owner can read it again.</summary>
+    public string? SamlMetadataUrl { get; set; }
+
+    public bool SsoEnabled => SsoProtocol == "saml"
+        ? !string.IsNullOrEmpty(SamlEntityId) && !string.IsNullOrEmpty(SamlSsoUrl) && !string.IsNullOrEmpty(SamlCertificates)
+        : !string.IsNullOrEmpty(SsoIssuer) && !string.IsNullOrEmpty(SsoClientId);
 }
 
 public static class OrgRoles
@@ -658,6 +723,22 @@ public sealed class UserSession
     public DateTime CreatedAt { get; set; }
     public DateTime ExpiresAt { get; set; }
     public string? UserAgent { get; set; }
+}
+
+/// <summary>
+/// A SAML request this server sent, or a SAML assertion it accepted, kept until it expires so that each is used once.
+/// The id is a hash: of the request id, or of the identity provider's entity id and the assertion id.
+/// </summary>
+public sealed class SamlMessageId
+{
+    public string Id { get; set; } = "";
+
+    /// <summary>request or assertion.</summary>
+    public string Kind { get; set; } = "";
+
+    public string OrganizationId { get; set; } = "";
+    public DateTime ExpiresAt { get; set; }
+    public DateTime? UsedAt { get; set; }
 }
 
 /// <summary>A single-use link sent by email: verify an address, reset a password, or join an organisation.</summary>
@@ -996,6 +1077,9 @@ public sealed class AppAuthConfig
     public bool ConfirmEmail { get; set; } = true;
     public bool MagicLinks { get; set; } = true;
 
+    /// <summary>Sign-in by phone with a code sent by text message. Off until the project turns it on.</summary>
+    public bool PhoneSignIn { get; set; }
+
     /// <summary>Data needs a second factor: users without one (or who did not use it) cannot read or change rows.</summary>
     public bool RequireMfa { get; set; }
 
@@ -1036,6 +1120,11 @@ public sealed class AppUser
     public DateTime? EmailConfirmedAt { get; set; }
     public string? PasswordHash { get; set; }
 
+    /// <summary>The user's phone number in E.164 (+64210000000), set once a code sent to it was entered. Null for none.</summary>
+    public string? Phone { get; set; }
+
+    public DateTime? PhoneConfirmedAt { get; set; }
+
     /// <summary>What the app keeps about the user (name, avatar…), as JSON. The user can change it.</summary>
     public string MetadataJson { get; set; } = "{}";
 
@@ -1074,6 +1163,42 @@ public sealed class AppToken
 
     /// <summary>What the token carries besides the user: a redirect, a PKCE verifier, a session id…</summary>
     public string? DataJson { get; set; }
+}
+
+/// <summary>
+/// A one-time code sent by text message: to sign in by phone (purpose sms) or to add a number to an account
+/// (phone_change). Kept only as a salted hash. Every request for a code leaves a row, sent or not, so the send limits
+/// count the same for numbers with and without an account.
+/// </summary>
+public sealed class AppPhoneCode
+{
+    public string Id { get; set; } = "";
+    public string ProjectId { get; set; } = "";
+
+    /// <summary>The number in E.164.</summary>
+    public string Phone { get; set; } = "";
+
+    /// <summary>sms or phone_change.</summary>
+    public string Purpose { get; set; } = "";
+
+    /// <summary>For phone_change: the user adding the number.</summary>
+    public string? UserId { get; set; }
+
+    /// <summary>For sms: whether entering the code may make a new account.</summary>
+    public bool CreateUser { get; set; }
+
+    public string Salt { get; set; } = "";
+    public string CodeHash { get; set; } = "";
+
+    /// <summary>A hash of the client address that asked, for the per-address limit.</summary>
+    public string IpHash { get; set; } = "";
+
+    public DateTime CreatedAt { get; set; }
+    public DateTime ExpiresAt { get; set; }
+    public int Attempts { get; set; }
+
+    /// <summary>When it was used, replaced or given up on. Set at once for a request that sent nothing.</summary>
+    public DateTime? UsedAt { get; set; }
 }
 
 // ---------------------------------------------------------------- Where each project's data lives

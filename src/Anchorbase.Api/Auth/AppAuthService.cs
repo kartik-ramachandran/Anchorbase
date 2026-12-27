@@ -23,6 +23,11 @@ public sealed record AppUserDto(
 {
     /// <summary>What the project says about the user, for policies: the user sees it but cannot change it.</summary>
     public JsonNode? Claims { get; init; }
+
+    /// <summary>The user's phone number in E.164, once confirmed with a code. Null for none.</summary>
+    public string? Phone { get; init; }
+
+    public bool PhoneConfirmed { get; init; }
 }
 
 public sealed record AppSession(string AccessToken, string TokenType, int ExpiresIn, long ExpiresAt, string RefreshToken, AppUserDto User);
@@ -35,7 +40,7 @@ public sealed record ProviderBody(string Id, string Kind, string? Name, string C
 public sealed record AppAuthConfigBody(
     bool? Enabled, bool? AllowSignUp, bool? PasswordSignIn, bool? ConfirmEmail, bool? MagicLinks, bool? RequireMfa,
     string? SiteUrl, List<string>? RedirectUrls, int? AccessTokenMinutes, List<ProviderBody>? Providers, List<AppTableRule>? Rules,
-    List<string>? AllowedOrigins = null, List<AppBucketRule>? StorageRules = null);
+    List<string>? AllowedOrigins = null, List<AppBucketRule>? StorageRules = null, bool? PhoneSignIn = null);
 
 public sealed record AppAuthConfigDto(
     bool Enabled, bool AllowSignUp, bool PasswordSignIn, bool ConfirmEmail, bool MagicLinks, bool RequireMfa, string? SiteUrl,
@@ -43,17 +48,24 @@ public sealed record AppAuthConfigDto(
     int Users, DateTime UpdatedAt, string UpdatedBy, IReadOnlyList<string> AllowedOrigins)
 {
     public IReadOnlyList<AppBucketRule> StorageRules { get; init; } = [];
+
+    /// <summary>Sign-in by phone with a code sent by text message.</summary>
+    public bool PhoneSignIn { get; init; }
+
+    /// <summary>Which SMS provider this server uses (outbox or twilio). Never its settings.</summary>
+    public string SmsProvider { get; init; } = "outbox";
 }
 
 /// <summary>
 /// Sign-in for a project's own app users, apart from the people who run the project in the studio: email and password
-/// (with confirmation), magic links, password recovery, authenticator-app codes, and OAuth / OpenID Connect providers.
+/// (with confirmation), magic links, password recovery, codes sent by text message, authenticator-app codes, and OAuth /
+/// OpenID Connect providers.
 /// Users get short-lived access tokens (JWT, HS256, signed with the project's own secret) and refresh tokens that turn
 /// over on each use. What a token may do with each table is set by the project's rules (<see cref="AppTableRule"/>).
 /// </summary>
 public sealed class AppAuthService(
     AnchorDb db, ProjectWriter writer, IDataProtectionProvider protection, EmailSender email, IHttpClientFactory http,
-    IOptions<AnchorOptions> options, IMemoryCache cache, Data.ProjectDatabases databases, Regions.ControlPlane directory)
+    IOptions<AnchorOptions> options, IMemoryCache cache, Data.ProjectDatabases databases, Regions.ControlPlane directory, ISmsSender sms)
 {
     public const string HttpClientName = "app-auth";
     private const string Purpose = "Anchorbase.AppAuth";
@@ -115,7 +127,10 @@ public sealed class AppAuthService(
         c.PublicKey, c.AccessTokenMinutes,
         Json.Read<List<AppProvider>>(c.ProvidersJson).Select(p => (object)new { p.Id, p.Kind, p.Name, p.ClientId, p.Authority, p.Enabled, hasSecret = p.ClientSecretProtected is not null }).ToList(),
         Json.Read<List<AppTableRule>>(c.RulesJson), await db.AppUsers.CountAsync(u => u.ProjectId == c.ProjectId, ct), c.UpdatedAt, c.UpdatedBy,
-        Json.Read<List<string>>(c.AllowedOriginsJson)) { StorageRules = Json.Read<List<AppBucketRule>>(c.StorageRulesJson) };
+        Json.Read<List<string>>(c.AllowedOriginsJson))
+    {
+        StorageRules = Json.Read<List<AppBucketRule>>(c.StorageRulesJson), PhoneSignIn = c.PhoneSignIn, SmsProvider = sms.Name,
+    };
 
     public async Task<AppAuthConfigDto> UpdateConfigAsync(Principal owner, string projectId, AppAuthConfigBody body, CancellationToken ct)
     {
@@ -124,12 +139,13 @@ public sealed class AppAuthService(
         var dto = await writer.WriteAsync(projectId, async scope =>
         {
             var c = await scope.Db.AppAuthConfigs.SingleAsync(x => x.ProjectId == projectId, ct);
-            var before = Json.Write(new { c.Enabled, c.AllowSignUp, c.PasswordSignIn, c.ConfirmEmail, c.MagicLinks, c.RequireMfa, c.SiteUrl, c.RedirectUrlsJson, c.RulesJson, providers = Json.Read<List<AppProvider>>(c.ProvidersJson).Select(p => p.Id) });
+            var before = Json.Write(new { c.Enabled, c.AllowSignUp, c.PasswordSignIn, c.ConfirmEmail, c.MagicLinks, c.PhoneSignIn, c.RequireMfa, c.SiteUrl, c.RedirectUrlsJson, c.RulesJson, providers = Json.Read<List<AppProvider>>(c.ProvidersJson).Select(p => p.Id) });
             if (body.Enabled is { } enabled) c.Enabled = enabled;
             if (body.AllowSignUp is { } signUp) c.AllowSignUp = signUp;
             if (body.PasswordSignIn is { } password) c.PasswordSignIn = password;
             if (body.ConfirmEmail is { } confirm) c.ConfirmEmail = confirm;
             if (body.MagicLinks is { } magic) c.MagicLinks = magic;
+            if (body.PhoneSignIn is { } phone) c.PhoneSignIn = phone;
             if (body.RequireMfa is { } mfa) c.RequireMfa = mfa;
             if (body.SiteUrl is not null) c.SiteUrl = string.IsNullOrWhiteSpace(body.SiteUrl) ? null : AbsoluteUrl(body.SiteUrl);
             if (body.RedirectUrls is not null) c.RedirectUrlsJson = Json.Write(body.RedirectUrls.Where(u => !string.IsNullOrWhiteSpace(u)).Select(AbsoluteUrl).Distinct().ToList());
@@ -190,7 +206,7 @@ public sealed class AppAuthService(
             c.UpdatedAt = Clock.Now();
             c.UpdatedBy = owner.Actor.Name;
             scope.Audit(owner.Actor, "auth.settings_changed", before: before,
-                after: Json.Write(new { c.Enabled, c.AllowSignUp, c.PasswordSignIn, c.ConfirmEmail, c.MagicLinks, c.RequireMfa, c.SiteUrl, c.RedirectUrlsJson, c.RulesJson, providers = Json.Read<List<AppProvider>>(c.ProvidersJson).Select(p => p.Id) }));
+                after: Json.Write(new { c.Enabled, c.AllowSignUp, c.PasswordSignIn, c.ConfirmEmail, c.MagicLinks, c.PhoneSignIn, c.RequireMfa, c.SiteUrl, c.RedirectUrlsJson, c.RulesJson, providers = Json.Read<List<AppProvider>>(c.ProvidersJson).Select(p => p.Id) }));
             return c;
         }, ct);
         cache.Remove(ConfigKey(projectId));
@@ -270,7 +286,7 @@ public sealed class AppAuthService(
         var token = new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
         {
             Issuer = Issuer, Audience = Audience, IssuedAt = now, NotBefore = now, Expires = expires,
-            Subject = new ClaimsIdentity([new Claim("sub", user.Id), new Claim("email", user.Email), new Claim("role", "authenticated"), new Claim("aal", aal), new Claim("session_id", family)]),
+            Subject = new ClaimsIdentity([new Claim("sub", user.Id), new Claim("email", user.Email), new Claim("phone", user.Phone ?? ""), new Claim("role", "authenticated"), new Claim("aal", aal), new Claim("session_id", family)]),
             Claims = new Dictionary<string, object> { ["ref"] = c.ProjectId },
             SigningCredentials = new SigningCredentials(Key(c), SecurityAlgorithms.HmacSha256),
         });
@@ -314,12 +330,13 @@ public sealed class AppAuthService(
         if (!result.IsValid) throw new ApiError(401, "invalid_token", result.Exception is SecurityTokenExpiredException ? "The token has expired. Refresh it." : "The token is not valid.");
         var sub = result.Claims["sub"].ToString()!;
         // A deleted or turned-off account stops working at once, whatever its token says.
-        var account = await db.AppUsers.AsNoTracking().Where(u => u.Id == sub && u.ProjectId == projectId).Select(u => new { u.DisabledAt, u.ClaimsJson }).SingleOrDefaultAsync(ct);
+        var account = await db.AppUsers.AsNoTracking().Where(u => u.Id == sub && u.ProjectId == projectId).Select(u => new { u.DisabledAt, u.ClaimsJson, u.Phone }).SingleOrDefaultAsync(ct);
         if (account is null || account.DisabledAt is not null) throw new ApiError(401, "unauthorized", "This account is turned off or no longer exists.");
         return AppRules.PrincipalFor(projectId, new AppUserContext(sub, result.Claims["email"].ToString(), result.Claims["aal"].ToString()!, config.RequireMfa, Rules(config))
         {
             Claims = (Json.Parse(account.ClaimsJson) as JsonObject ?? []).ToDictionary(kv => kv.Key, kv => kv.Value?.DeepClone()),
             Buckets = BucketRules(config),
+            Phone = account.Phone,
         });
     }
 
@@ -371,7 +388,7 @@ public sealed class AppAuthService(
 
     private static AppUserDto UserDto(AppUser u, IReadOnlyList<string> providers) => new(
         u.Id, u.Email, u.EmailConfirmedAt is not null, u.CreatedAt, u.LastSignInAt, u.DisabledAt is not null, u.MfaEnabledAt is not null, providers, Json.Parse(u.MetadataJson))
-    { Claims = Json.Parse(u.ClaimsJson) };
+    { Claims = Json.Parse(u.ClaimsJson), Phone = u.Phone, PhoneConfirmed = u.PhoneConfirmedAt is not null };
 
     private async Task<string> OneTimeAsync(AppAuthConfig c, AppUser? user, string kind, object? data, TimeSpan life, CancellationToken ct)
     {
@@ -534,6 +551,192 @@ public sealed class AppAuthService(
         await db.SaveChangesAsync(ct);
         var redirect = JsonNode.Parse(t.DataJson ?? "{}")?["redirect"]?.GetValue<string>();
         return (await SignedInAsync(c, user, ct), redirect);
+    }
+
+    // ---------------------------------------------------------------- Phone and text-message codes
+
+    private SmsOptions Sms => options.Value.Sms;
+
+    private static void RequirePhone(AppAuthConfig c)
+    {
+        if (!c.PhoneSignIn) throw new ApiError(403, "phone_off", "This app does not sign in by phone. Turn it on under Authentication in the studio.");
+    }
+
+    private Task<AppUser?> UserByPhoneAsync(string projectId, string phone, CancellationToken ct) =>
+        db.AppUsers.SingleOrDefaultAsync(u => u.ProjectId == projectId && u.Phone == phone, ct);
+
+    /// <summary>A code's salted hash. The salt is the row's own, so equal codes for two numbers never look alike.</summary>
+    private static string CodeHash(string salt, string phone, string purpose, string code) =>
+        Convert.ToHexStringLower(HMACSHA256.HashData(Convert.FromBase64String(salt), Encoding.UTF8.GetBytes($"{phone}:{purpose}:{code}")));
+
+    /// <summary>
+    /// Sends a six-digit code by text message: to sign in (and sign up, when allowed), like signInWithOtp({ phone }).
+    /// A number without an account gets nothing when no account may be made, but the answer is the same.
+    /// </summary>
+    public async Task SendPhoneCodeAsync(string projectId, string? phoneIn, bool createUser, string? clientAddress, CancellationToken ct)
+    {
+        var c = await EnabledAsync(projectId, ct);
+        RequirePhone(c);
+        var phone = PhoneNumbers.Normalize(phoneIn);
+        await CheckSendLimitsAsync(projectId, phone, clientAddress, ct);
+        var user = await UserByPhoneAsync(projectId, phone, ct);
+        var send = user is null ? createUser && c.AllowSignUp : user.DisabledAt is null;
+        await SendCodeAsync(c, phone, "sms", null, createUser && c.AllowSignUp, send, clientAddress, ct);
+    }
+
+    /// <summary>A signed-in user adds or changes their phone number: a code goes to the new number (Supabase's phone_change).</summary>
+    public async Task SendPhoneChangeAsync(Principal principal, string? phoneIn, string? clientAddress, CancellationToken ct)
+    {
+        var (c, user) = await MeAsync(principal, ct);
+        RequirePhone(c);
+        var phone = PhoneNumbers.Normalize(phoneIn);
+        if (phone == user.Phone) throw new ApiError(409, "exists", "That is your number already.");
+        await CheckSendLimitsAsync(c.ProjectId, phone, clientAddress, ct);
+        if (await db.AppUsers.AnyAsync(u => u.ProjectId == c.ProjectId && u.Phone == phone && u.Id != user.Id, ct))
+            throw new ApiError(409, "phone_exists", "Another account has that phone number.");
+        await SendCodeAsync(c, phone, "phone_change", user.Id, false, true, clientAddress, ct);
+    }
+
+    /// <summary>Too many codes to one number, from one address, or from the whole project in the last hour: refused.</summary>
+    private async Task CheckSendLimitsAsync(string projectId, string phone, string? clientAddress, CancellationToken ct)
+    {
+        var now = DateTime.UtcNow;
+        var hour = now.AddHours(-1);
+        var codes = db.AppPhoneCodes.AsNoTracking().Where(x => x.ProjectId == projectId && x.CreatedAt > hour);
+        var last = await codes.Where(x => x.Phone == phone).OrderByDescending(x => x.CreatedAt).Select(x => (DateTime?)x.CreatedAt).FirstOrDefaultAsync(ct);
+        if (last is { } at && Sms.ResendSeconds > 0 && at > now.AddSeconds(-Sms.ResendSeconds))
+            throw new ApiError(429, "too_soon", $"A code was sent to this number just now. Wait {Sms.ResendSeconds} seconds before asking for another.");
+        if (await codes.CountAsync(x => x.Phone == phone, ct) >= Sms.SendsPerPhonePerHour)
+            throw new ApiError(429, "too_many_codes", "Too many codes were sent to this number. Try again in an hour.");
+        var ip = Keys.Hash(clientAddress ?? "local");
+        if (await codes.CountAsync(x => x.IpHash == ip, ct) >= Sms.SendsPerIpPerHour)
+            throw new ApiError(429, "too_many_codes", "Too many codes were asked for from this address. Try again in an hour.");
+        if (await codes.CountAsync(ct) >= Sms.SendsPerProjectPerHour)
+            throw new ApiError(429, "too_many_codes", "This app has sent too many codes in the last hour. Try again later.");
+    }
+
+    /// <summary>Makes a new code (any earlier one for the number stops working) and sends it, or only records the request.</summary>
+    private async Task SendCodeAsync(AppAuthConfig c, string phone, string purpose, string? userId, bool createUser, bool send, string? clientAddress, CancellationToken ct)
+    {
+        var now = DateTime.UtcNow;
+        await db.AppPhoneCodes.Where(x => x.ProjectId == c.ProjectId && x.Phone == phone && x.Purpose == purpose && x.UsedAt == null)
+            .ExecuteUpdateAsync(x => x.SetProperty(p => p.UsedAt, now), ct);
+        var code = RandomNumberGenerator.GetInt32(0, 1_000_000).ToString("D6");
+        var salt = Convert.ToBase64String(RandomNumberGenerator.GetBytes(16));
+        var row = new AppPhoneCode
+        {
+            Id = Ids.New("otp"), ProjectId = c.ProjectId, Phone = phone, Purpose = purpose, UserId = userId, CreateUser = createUser,
+            Salt = salt, CodeHash = CodeHash(salt, phone, purpose, code), IpHash = Keys.Hash(clientAddress ?? "local"),
+            CreatedAt = now, ExpiresAt = now.AddMinutes(Math.Max(1, Sms.CodeMinutes)), UsedAt = send ? null : now,
+        };
+        db.AppPhoneCodes.Add(row);
+        await db.SaveChangesAsync(ct);
+        if (!send) return;
+
+        var project = await db.Projects.AsNoTracking().Where(p => p.Id == c.ProjectId).Select(p => p.Name).SingleOrDefaultAsync(ct) ?? "your app";
+        var text = purpose == "sms"
+            ? $"{code} is your {project} sign-in code. It works for {Math.Max(1, Sms.CodeMinutes)} minutes. Do not share it."
+            : $"{code} is your {project} code to add this number. It works for {Math.Max(1, Sms.CodeMinutes)} minutes.";
+        try
+        {
+            await sms.SendAsync(phone, text, ct);
+        }
+        catch (SmsFailedException e)
+        {
+            row.UsedAt = DateTime.UtcNow;
+            await db.SaveChangesAsync(CancellationToken.None);
+            throw new ApiError(502, "sms_failed", $"The text message could not be sent. {e.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Checks a code sent by text message, like verifyOtp({ phone, token, type }). Type sms signs in (making the account
+    /// on first sign-in, where allowed); type phone_change, sent with the user's access token, adds the number to the
+    /// account. A code works once, for a few minutes, and stops working after a few wrong tries.
+    /// </summary>
+    public async Task<object> VerifyPhoneAsync(string projectId, string? type, string? phoneIn, string? token, Principal? principal, CancellationToken ct)
+    {
+        var c = await EnabledAsync(projectId, ct);
+        RequirePhone(c);
+        if (type is not ("sms" or "phone_change")) throw new ApiError(422, "invalid", "type is sms or phone_change for a phone code.");
+        var phone = PhoneNumbers.Normalize(phoneIn);
+        var me = type == "phone_change" ? await MeAsync(principal ?? throw new ApiError(401, "unauthorized", "Send the user's access token."), ct) : default;
+        var row = await UseCodeAsync(projectId, phone, type, token, ct);
+
+        if (type == "phone_change")
+        {
+            var user = me.User;
+            if (row.UserId != user.Id) throw new ApiError(401, "invalid_token", "This code has expired or was used already. Ask for a new one.");
+            if (await db.AppUsers.AnyAsync(u => u.ProjectId == projectId && u.Phone == phone && u.Id != user.Id, ct))
+                throw new ApiError(409, "phone_exists", "Another account has that phone number.");
+            user.Phone = phone;
+            user.PhoneConfirmedAt = Clock.Now();
+            try { await db.SaveChangesAsync(ct); }
+            catch (DbUpdateException) { throw new ApiError(409, "phone_exists", "Another account has that phone number."); }
+            return await SessionAsync(c, user, principal!.App!.Aal, ct);
+        }
+
+        var account = await UserByPhoneAsync(projectId, phone, ct);
+        if (account is null)
+        {
+            if (!row.CreateUser || !c.AllowSignUp) throw new ApiError(403, "signup_off", "This app does not take new sign-ups.");
+            var id = Ids.New("usr");
+            // Every account has an email; one that signed up by phone gets an address that can never receive mail.
+            account = new AppUser { Id = id, ProjectId = projectId, Email = $"{id}@users.invalid", Phone = phone, PhoneConfirmedAt = Clock.Now(), CreatedAt = Clock.Now() };
+            db.AppUsers.Add(account);
+            try { await db.SaveChangesAsync(ct); }
+            catch (DbUpdateException)
+            {
+                // The same number signed up twice at once: use the account that won.
+                db.ChangeTracker.Clear();
+                account = await UserByPhoneAsync(projectId, phone, ct) ?? throw new ApiError(409, "conflict", "Try again.");
+            }
+        }
+        else
+        {
+            account.PhoneConfirmedAt ??= Clock.Now();
+            await db.SaveChangesAsync(ct);
+        }
+
+        if (account.DisabledAt is not null) throw new ApiError(403, "disabled", "This account is turned off.");
+        return await SignedInAsync(c, account, ct);
+    }
+
+    /// <summary>
+    /// Uses up the number's live code if the one given matches. Each try counts, in the database, before the code is
+    /// compared (in constant time), so tries at once cannot get past the limit.
+    /// </summary>
+    private async Task<AppPhoneCode> UseCodeAsync(string projectId, string phone, string purpose, string? token, CancellationToken ct)
+    {
+        var now = DateTime.UtcNow;
+        var row = await db.AppPhoneCodes.AsNoTracking()
+            .Where(x => x.ProjectId == projectId && x.Phone == phone && x.Purpose == purpose && x.UsedAt == null)
+            .OrderByDescending(x => x.CreatedAt).FirstOrDefaultAsync(ct);
+        if (row is null || row.ExpiresAt < now) throw new ApiError(401, "invalid_token", "This code has expired or was used already. Ask for a new one.");
+
+        var max = Math.Max(1, Sms.MaxAttempts);
+        var counted = await db.AppPhoneCodes.Where(x => x.Id == row.Id && x.UsedAt == null && x.Attempts < max)
+            .ExecuteUpdateAsync(x => x.SetProperty(p => p.Attempts, p => p.Attempts + 1), ct);
+        if (counted == 0) throw new ApiError(429, "too_many_attempts", "Too many wrong codes. Ask for a new one.");
+
+        var given = (token ?? "").Trim();
+        var right = CryptographicOperations.FixedTimeEquals(
+            Encoding.ASCII.GetBytes(CodeHash(row.Salt, phone, purpose, given)), Encoding.ASCII.GetBytes(row.CodeHash));
+        if (!right)
+        {
+            if (row.Attempts + 1 >= max)
+            {
+                await db.AppPhoneCodes.Where(x => x.Id == row.Id && x.UsedAt == null).ExecuteUpdateAsync(x => x.SetProperty(p => p.UsedAt, DateTime.UtcNow), ct);
+                throw new ApiError(400, "invalid_code", "That code is not right, and it has now stopped working. Ask for a new one.");
+            }
+
+            throw new ApiError(400, "invalid_code", "That code is not right.");
+        }
+
+        // Once only, even when the right code arrives twice at the same moment.
+        var used = await db.AppPhoneCodes.Where(x => x.Id == row.Id && x.UsedAt == null).ExecuteUpdateAsync(x => x.SetProperty(p => p.UsedAt, DateTime.UtcNow), ct);
+        if (used == 0) throw new ApiError(401, "invalid_token", "This code has expired or was used already. Ask for a new one.");
+        return row;
     }
 
     // ---------------------------------------------------------------- The signed-in user
@@ -768,7 +971,14 @@ public sealed class AppAuthService(
     {
         RequireOwner(owner);
         var q = db.AppUsers.AsNoTracking().Where(u => u.ProjectId == projectId);
-        if (!string.IsNullOrWhiteSpace(search)) q = q.Where(u => u.Email.Contains(search.Trim().ToLower()) || u.Id == search.Trim());
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            var text = search.Trim();
+            var digits = new string(text.Where(char.IsAsciiDigit).ToArray());
+            q = digits.Length >= 4 && text.All(ch => char.IsAsciiDigit(ch) || ch is '+' or ' ' or '-' or '(' or ')')
+                ? q.Where(u => u.Phone != null && u.Phone.Contains(digits))
+                : q.Where(u => u.Email.Contains(text.ToLower()) || u.Id == text);
+        }
         var users = await q.OrderByDescending(u => u.CreatedAt).Take(Math.Clamp(limit, 1, 500)).ToListAsync(ct);
         var ids = users.Select(u => u.Id).ToList();
         var providers = (await db.AppIdentities.AsNoTracking().Where(i => ids.Contains(i.UserId)).ToListAsync(ct)).ToLookup(i => i.UserId, i => i.Provider);
@@ -827,6 +1037,7 @@ public sealed class AppAuthService(
             var u = await scope.Db.AppUsers.SingleOrDefaultAsync(x => x.Id == id && x.ProjectId == projectId, ct) ?? throw new ApiError(404, "not_found", $"No user '{id}'.");
             await scope.Db.AppTokens.Where(t => t.UserId == u.Id).ExecuteDeleteAsync(ct);
             await scope.Db.AppIdentities.Where(i => i.UserId == u.Id).ExecuteDeleteAsync(ct);
+            await scope.Db.AppPhoneCodes.Where(x => x.ProjectId == projectId && x.UserId == u.Id).ExecuteDeleteAsync(ct);
             scope.Db.AppUsers.Remove(u);
             scope.Audit(owner.Actor, "auth.user_deleted", detail: $"{u.Id} {u.Email}");
             return true;

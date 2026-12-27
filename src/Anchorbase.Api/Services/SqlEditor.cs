@@ -27,7 +27,8 @@ public sealed record SqlStatementResult(
 /// Anything else (functions, grants, triggers) is refused: it would change the database around the audit log.
 /// </summary>
 public sealed class SqlEditor(
-    AnchorDb db, SilverService silver, RecordService records, SchemaService schema, AdminService admin, Microsoft.Extensions.Options.IOptions<AnchorOptions> options)
+    AnchorDb db, SilverService silver, RecordService records, SchemaService schema, AdminService admin, Microsoft.Extensions.Options.IOptions<AnchorOptions> options,
+    AgentSql agentSql)
 {
     /// <summary>The most rows one statement may write.</summary>
     public const int MaxWrites = 5000;
@@ -199,7 +200,6 @@ public sealed class SqlEditor(
     public async Task<IReadOnlyList<SqlStatementResult>> RunAsync(Principal principal, string projectId, string sql, bool preview, int maxRows, CancellationToken ct)
     {
         if (!db.Database.IsNpgsql()) throw new ApiError(409, "sql_unavailable", "The SQL editor needs PostgreSQL. This server runs on SQLite.");
-        if (!principal.CanReadAudit) throw new ApiError(403, "forbidden", "SQL can read every table, so it needs access to all of them.");
         if (string.IsNullOrWhiteSpace(sql)) throw new ApiError(422, "invalid", "Write a statement to run.");
         var statements = Split(sql);
         if (statements.Count == 0) throw new ApiError(422, "invalid", "Write a statement to run.");
@@ -233,7 +233,17 @@ public sealed class SqlEditor(
     {
         var t = s.Toks;
         var head = t[0];
-        if (head.Is("select") || head.Is("with") || head.Is("values") || head.Is("table") || head.Is("explain") || head.Is("show"))
+        var reading = head.Is("select") || head.Is("with") || head.Is("values") || head.Is("table") || head.Is("explain") || head.Is("show");
+        // Agents, and people held to some tables: queries only, on views of what their grants let them see.
+        if (!principal.CanReadAudit)
+        {
+            if (!reading)
+                throw new ApiError(403, "read_only", "Your SQL is for reading. Send changes with submit_change (or the REST API), where they can be held for approval, and table changes with propose_schema_change.");
+            var mine = await agentSql.QueryAsync(principal, projectId, s.Text, maxRows, ct);
+            return new SqlStatementResult(Short(s.Text), "read", Columns: mine.Columns, Rows: mine.Rows, Truncated: mine.Truncated, Count: mine.Rows.Count);
+        }
+
+        if (reading)
         {
             // The role it runs as can only read silver, so whatever this says, it cannot change anything.
             var r = await silver.QueryAsync(projectId, s.Text, maxRows, ct);

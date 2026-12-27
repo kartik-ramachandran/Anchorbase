@@ -237,7 +237,7 @@ public sealed class AdminService(AnchorDb db, ProjectWriter writer, PackCatalog 
     /// <summary>Pauses a key (it is refused until resumed) or resumes it. People who approve changes may pause, as well as admins.</summary>
     public async Task<KeyDto> PauseKeyAsync(Principal who, string projectId, string keyId, bool pause, string? reason, CancellationToken ct)
     {
-        if (!who.IsOwner && !who.CanApprove) throw new ApiError(403, "forbidden", "Only people who approve changes can pause or resume a key.");
+        if (!who.IsOwner && !who.CanApprove && who.Kind != PrincipalKind.Admin) throw new ApiError(403, "forbidden", "Only people who approve changes can pause or resume a key.");
         string? hash = null;
         var dto = await writer.WriteAsync(projectId, async scope =>
         {
@@ -496,7 +496,7 @@ public sealed class AdminService(AnchorDb db, ProjectWriter writer, PackCatalog 
         }, ct);
     }
 
-    private static void CheckDefinition(string name, IReadOnlyList<FieldDef> fields)
+    internal static void CheckDefinition(string name, IReadOnlyList<FieldDef> fields)
     {
         var errors = SchemaValidator.ValidateDefinition(fields);
         if (!SchemaValidator.IsCollectionName(name))

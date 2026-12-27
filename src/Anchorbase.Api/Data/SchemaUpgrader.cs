@@ -85,6 +85,14 @@ public static class SchemaUpgrader
             AddColumn(c, pg, "Projects", "BranchName", "text NULL", "TEXT NULL");
             AddColumn(c, pg, "Governance", "LastBackupAt", "timestamp with time zone NULL", "TEXT NULL");
         }),
+        new(11, "app users sign in by phone", (c, pg) =>
+        {
+            AddColumn(c, pg, "AppAuthConfigs", "PhoneSignIn", "boolean NOT NULL DEFAULT false", "INTEGER NOT NULL DEFAULT 0");
+            AddColumn(c, pg, "AppUsers", "Phone", "text NULL", "TEXT NULL");
+            AddColumn(c, pg, "AppUsers", "PhoneConfirmedAt", "timestamp with time zone NULL", "TEXT NULL");
+        }),
+        new(12, "files keep the Cache-Control they were uploaded with (resumable uploads)", (c, pg) =>
+            AddColumn(c, pg, "Files", "CacheControl", "text NULL", "TEXT NULL")),
     ];
 
     /// <summary>The global control plane (<see cref="ControlDb"/>). Its tables so far are all created from the model.</summary>
@@ -103,6 +111,19 @@ public static class SchemaUpgrader
             AddColumn(c, pg, "Organizations", "MaxProjects", "integer NULL", "INTEGER NULL");
             AddColumn(c, pg, "Organizations", "MaxRowsPerProject", "bigint NULL", "INTEGER NULL");
             AddColumn(c, pg, "Organizations", "MaxStorageBytesPerProject", "bigint NULL", "INTEGER NULL");
+        }),
+        new(3, "single sign-on over SAML 2.0", (c, pg) =>
+        {
+            AddColumn(c, pg, "Organizations", "SsoProtocol", "text NULL", "TEXT NULL");
+            AddColumn(c, pg, "Organizations", "SamlEntityId", "text NULL", "TEXT NULL");
+            AddColumn(c, pg, "Organizations", "SamlSsoUrl", "text NULL", "TEXT NULL");
+            AddColumn(c, pg, "Organizations", "SamlCertificates", "text NULL", "TEXT NULL");
+            AddColumn(c, pg, "Organizations", "SamlMetadataUrl", "text NULL", "TEXT NULL");
+        }),
+        new(4, "people suspended by the platform admin", (c, pg) =>
+        {
+            AddColumn(c, pg, "Users", "SuspendedAt", "timestamp with time zone NULL", "TEXT NULL");
+            AddColumn(c, pg, "Users", "SuspendedReason", "text NULL", "TEXT NULL");
         }),
     ];
 

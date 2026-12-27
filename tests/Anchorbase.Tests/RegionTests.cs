@@ -18,7 +18,7 @@ public sealed class TwoRegions : IDisposable
     public TestHost Nz { get; }
     public TestHost Au { get; }
 
-    public TwoRegions()
+    public TwoRegions(IReadOnlyDictionary<string, string>? settings = null)
     {
         TestHost? nz = null, au = null;
         HttpMessageHandler Route() => new Router(() => nz!, () => au!);
@@ -41,6 +41,7 @@ public sealed class TwoRegions : IDisposable
             h.Settings["Anchorbase:Regions:nz-north"] = "http://nz.test";
             h.Settings["Anchorbase:Regions:au-east"] = "http://au.test";
             h.Settings["Anchorbase:InterRegionKey"] = Key;
+            foreach (var (k, v) in settings ?? new Dictionary<string, string>()) h.Settings[k] = v;
         }
 
         Nz = nz;
@@ -207,6 +208,50 @@ public sealed class RegionTests
         });
         Assert.False(Directory.Exists(Path.Combine(r.Nz.StorageRoot, id)) && Directory.EnumerateFiles(Path.Combine(r.Nz.StorageRoot, id)).Any());
         r.Nz.WithControl(c => Assert.Equal("nz-north", c.Directory.Single(d => d.ProjectId == id).MovedFrom));
+    }
+
+    [Fact]
+    public async Task A_large_project_moves_in_parts_and_takes_its_import_files_along()
+    {
+        // Parts of five: 40 rows, a long audit log and stream messages each go across in many requests.
+        using var r = new TwoRegions(new Dictionary<string, string> { ["Anchorbase:MoveBatchSize"] = "5" });
+        var made = await (await r.Nz.As(TestHost.AdminKey).PostAsJsonAsync("/v1/projects", new { name = "Big mover" })).Json();
+        var id = made["project"]!["id"]!.GetValue<string>();
+        var nz = r.Nz.As(made["ownerKey"]!["secret"]!.GetValue<string>());
+        (await nz.PostAsJsonAsync($"/v1/projects/{id}/collections", new { name = "invoices", fields = new object[] { new { name = "total", type = "number" } } })).EnsureSuccessStatusCode();
+        for (var i = 0; i < 40; i++)
+            (await nz.PostAsJsonAsync($"/v1/projects/{id}/collections/invoices/records", new { id = $"i{i:D2}", data = new { total = i * 10 } })).EnsureSuccessStatusCode();
+        (await nz.PostAsJsonAsync($"/v1/projects/{id}/streams/topics", new { name = "payments", partitions = 1 })).EnsureSuccessStatusCode();
+        for (var i = 0; i < 12; i++)
+            (await nz.PostAsJsonAsync($"/v1/projects/{id}/streams/topics/payments/messages", new { value = new { i } })).EnsureSuccessStatusCode();
+        (await nz.PostAsJsonAsync($"/v1/projects/{id}/buckets", new { name = "receipts" })).EnsureSuccessStatusCode();
+        (await nz.PutAsync($"/v1/projects/{id}/buckets/receipts/files/R-1.txt", new StringContent("receipt one"))).EnsureSuccessStatusCode();
+        // The raw file an import came from, as the importer keeps it.
+        var source = Anchorbase.Api.Import.ImportService.SourcePrefix(id) + "imp_test.csv";
+        var nzBlobs = r.Nz.Services.GetRequiredService<Anchorbase.Api.Storage.IBlobStore>();
+        await using (var csv = new MemoryStream("id,total\ni1,10\n"u8.ToArray())) await nzBlobs.WriteAsync(source, csv, "text/csv", CancellationToken.None);
+        var headBefore = (await (await nz.GetAsync($"/v1/projects/{id}")).Json())["lastSeq"]!.GetValue<long>();
+
+        var moved = await nz.PostAsJsonAsync($"/v1/projects/{id}/move", new { region = "au-east" });
+        Assert.True(moved.StatusCode == HttpStatusCode.OK, await moved.Content.ReadAsStringAsync());
+
+        var au = r.Au.As(made["ownerKey"]!["secret"]!.GetValue<string>());
+        Assert.Equal(40, (await (await au.GetAsync($"/v1/projects/{id}/collections/invoices/records?limit=100")).Json()).AsArray().Count);
+        var verify = await (await au.GetAsync($"/v1/projects/{id}/audit/verify")).Json();
+        Assert.True(verify["valid"]!.GetValue<bool>(), verify.ToJsonString());
+        Assert.Equal(headBefore + 2, verify["entries"]!.GetValue<long>());
+        Assert.Equal(12, (await (await au.GetAsync($"/v1/projects/{id}/streams/topics/payments/verify")).Json())["messages"]!.GetValue<long>());
+        Assert.Equal("receipt one", await (await au.GetAsync($"/v1/projects/{id}/buckets/receipts/files/R-1.txt")).Content.ReadAsStringAsync());
+
+        // The import's raw file is in AU now, and gone from NZ.
+        var auBlobs = r.Au.Services.GetRequiredService<Anchorbase.Api.Storage.IBlobStore>();
+        Assert.True(await auBlobs.ExistsAsync(source, CancellationToken.None));
+        await using (var read = await auBlobs.OpenReadAsync(source, CancellationToken.None))
+            Assert.Equal("id,total\ni1,10\n", await new StreamReader(read).ReadToEndAsync());
+        Assert.False(await nzBlobs.ExistsAsync(source, CancellationToken.None));
+        // Nothing is left waiting in AU's staging area.
+        var staging = Path.Combine(Path.GetFullPath(r.Au.StorageRoot), ".incoming");
+        Assert.True(!Directory.Exists(staging) || Directory.GetDirectories(staging).Length == 0);
     }
 
     [Fact]

@@ -17,9 +17,9 @@ public static class AppAuthApi
 {
     public sealed record SignUpBody(string? Email, string? Password, JsonObject? Data, string? RedirectTo);
     public sealed record TokenBody(string? GrantType, string? Email, string? Password, string? RefreshToken);
-    public sealed record LinkBody(string? Email, string? RedirectTo, bool? CreateUser);
-    public sealed record VerifyBody(string? Type, string? Token);
-    public sealed record UserBody(string? Password, JsonObject? Data);
+    public sealed record LinkBody(string? Email, string? RedirectTo, bool? CreateUser, string? Phone = null);
+    public sealed record VerifyBody(string? Type, string? Token, string? Phone = null);
+    public sealed record UserBody(string? Password, JsonObject? Data, string? Phone = null);
     public sealed record CodeBody(string? Code, string? MfaToken);
     public sealed record RotateBody(string? What);
     public sealed record NewUserBody(string? Email, string? Password, bool? Invite);
@@ -40,7 +40,7 @@ public static class AppAuthApi
             var c = await db.AppAuthConfigs.FindAsync([projectId], ct);
             if (c is null || !c.Enabled) return Results.Ok(new { enabled = false });
             var providers = Json.Read<List<AppProvider>>(c.ProvidersJson).Where(p => p.Enabled).Select(p => new { p.Id, p.Name, p.Kind });
-            return Results.Ok(new { enabled = true, signUp = c.AllowSignUp, password = c.PasswordSignIn, magicLinks = c.MagicLinks, requireMfa = c.RequireMfa, providers });
+            return Results.Ok(new { enabled = true, signUp = c.AllowSignUp, password = c.PasswordSignIn, magicLinks = c.MagicLinks, phone = c.PhoneSignIn, requireMfa = c.RequireMfa, providers });
         });
 
         auth.MapPost("/signup", async (string projectId, SignUpBody body, HttpContext http, AppAuthService svc, CancellationToken ct) =>
@@ -54,8 +54,15 @@ public static class AppAuthApi
                 _ => throw new ApiError(422, "invalid", "grantType is password or refresh_token."),
             });
 
+        // An emailed link, or with a phone number instead, a code by text message.
         auth.MapPost("/otp", async (string projectId, LinkBody body, HttpContext http, AppAuthService svc, CancellationToken ct) =>
         {
+            if (body.Phone is not null)
+            {
+                await svc.SendPhoneCodeAsync(projectId, body.Phone, body.CreateUser ?? true, http.Connection.RemoteIpAddress?.ToString(), ct);
+                return Results.Ok(new { sent = true });
+            }
+
             await svc.SendLinkAsync(projectId, "magiclink", body.Email, body.RedirectTo, body.CreateUser ?? true, BaseUrl(http), ct);
             return Results.Ok(new { sent = true });
         });
@@ -66,8 +73,10 @@ public static class AppAuthApi
             return Results.Ok(new { sent = true });
         });
 
-        auth.MapPost("/verify", async (string projectId, VerifyBody body, AppAuthService svc, CancellationToken ct) =>
-            Results.Ok((await svc.VerifyAsync(projectId, body.Type, body.Token, ct)).Session));
+        auth.MapPost("/verify", async (string projectId, VerifyBody body, HttpContext http, AppAuthService svc, CancellationToken ct) =>
+            body.Type is "sms" or "phone_change"
+                ? Results.Ok(await svc.VerifyPhoneAsync(projectId, body.Type, body.Phone, body.Token, body.Type == "phone_change" ? await Me(http, projectId) : null, ct))
+                : Results.Ok((await svc.VerifyAsync(projectId, body.Type, body.Token, ct)).Session));
 
         // An emailed link: confirm, sign in, and send the browser back to the app with the tokens in the fragment.
         auth.MapGet("/verify", async (string projectId, string? type, string? token, HttpContext http, AppAuthService svc, CancellationToken ct) =>
@@ -102,8 +111,13 @@ public static class AppAuthApi
         auth.MapGet("/user", async (string projectId, HttpContext http, AppAuthService svc, CancellationToken ct) =>
             Results.Ok(await svc.GetUserAsync(await Me(http, projectId), ct)));
 
+        // A new phone number is not saved here: a code goes to it, and POST /verify with type phone_change adds it.
         auth.MapPut("/user", async (string projectId, UserBody body, HttpContext http, AppAuthService svc, CancellationToken ct) =>
-            Results.Ok(await svc.UpdateUserAsync(await Me(http, projectId), body.Password, body.Data, ct)));
+        {
+            var me = await Me(http, projectId);
+            if (body.Phone is not null) await svc.SendPhoneChangeAsync(me, body.Phone, http.Connection.RemoteIpAddress?.ToString(), ct);
+            return Results.Ok(await svc.UpdateUserAsync(me, body.Password, body.Data, ct));
+        });
 
         auth.MapPost("/logout", async (string projectId, HttpContext http, AppAuthService svc, CancellationToken ct) =>
         {

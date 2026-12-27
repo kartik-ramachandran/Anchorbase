@@ -116,13 +116,37 @@ If the app's database user may not create roles, silver still works (typed table
 
 ## Moving a project between regions
 
-`POST /v1/projects/{id}/move { "region": "au-east" }`, as a project admin. Writes to the project wait while it moves. The receiving region checks the whole audit chain, adds a `project.moved_in` entry to it, rebuilds silver and gold, and takes over the project's keys. Only then does the sending region delete its copy, leaving a stub that answers `421` with the new address. The lake is not moved: the new region exports its own. **Neither are the raw files imports came from, which the old region then deletes:** download any you need first.
+`POST /v1/projects/{id}/move { "region": "au-east" }`, as a project admin. Writes to the project wait while it moves. The receiving region checks the whole audit chain, adds a `project.moved_in` entry to it, rebuilds silver and gold, and takes over the project's keys. Only then does the sending region delete its copy, leaving a stub that answers `421` with the new address. The project goes in parts: what it is first, then its rows, audit log and stream messages in batches of `Anchorbase:MoveBatchSize` (2,000), then its files and the raw files of its imports one at a time. The receiving region keeps the parts under `<StorageRoot>/.incoming` until the last one arrives, then checks and takes the project in one transaction; a move that fails part way is dropped there, and parts left unfinished for a day are cleared. The lake is not moved: the new region exports its own. Unfinished resumable uploads and cached transformed images stay behind.
 
 ## SQL editor, edge functions and app sign-in
 
 - **SQL editor** needs PostgreSQL and silver (on by default). Queries run as the project's read-only silver role; changes are written through Anchorbase, at most 5,000 rows per statement.
 - **Edge functions** run in-process in a JavaScript sandbox (Jint): no file system, no .NET, `fetch` only to addresses the network guard allows (`Anchorbase:AllowPrivateNetworkTargets`), a stop if one allocates more than 256 MB in a second or the server runs short of memory, and a time limit per function: up to `Anchorbase:FunctionMaxSeconds` (default 60) for requests, and up to `Anchorbase:Jobs:MaxSeconds` (default 900) for jobs. At most 32 run at once per server, of which at most `Anchorbase:Jobs:SlotsPerServer` (default 8) are jobs. Cron schedules are claimed in the database, so with several servers each occurrence is queued once, as a job. Jobs are leased: one server runs each, and if it dies another takes the job up once the lease (the job's time limit plus a minute) runs out. A function's limit on jobs at once holds across servers (on PostgreSQL the claim takes a lock per function).
 - **Sign-in for app users** sends confirmation, magic-link, recovery and invitation emails, so set `Anchorbase:Smtp` in production (without it they go to the outbox, as for the studio). The sign-in endpoints are rate-limited per address with `Anchorbase:AuthRequestsPerMinute`. User tokens are HS256 JWTs signed with a secret per project, kept encrypted with the data protection keys; rotating it signs every user out. For OAuth providers, register the callback address the Authentication page shows.
+
+## Text messages for phone sign-in
+
+App users can sign in by phone once a project turns it on (Authentication, Sign-in methods, Phone). A six-digit code goes to the number by text message. `Anchorbase:Sms:Provider` picks how:
+
+- `outbox` (the default) sends nothing. Messages are written to `Anchorbase:Sms:OutboxFolder` (default `data/sms-outbox`) and, in development, shown at `/dev/outbox`. Use it for local work and tests only.
+- `twilio` sends them with Twilio's Messages API over HTTPS. No Twilio SDK is needed.
+
+```json
+"Anchorbase": {
+  "Sms": {
+    "Provider": "twilio",
+    "Twilio": {
+      "AccountSid": "AC…",
+      "AuthToken": "from your secret store",
+      "From": "+15005550006"
+    }
+  }
+}
+```
+
+Set `MessagingServiceSid` (MG…) instead of `From` to let a messaging service choose the sending number. Keep the auth token in a secret store or an environment variable (`Anchorbase__Sms__Twilio__AuthToken`), not in `appsettings.json`. No API returns these settings; the studio shows only the provider's name.
+
+Codes are kept as salted hashes, work for `CodeMinutes` (default 5) and once only, and stop working after `MaxAttempts` wrong tries (default 5). A new code replaces the one before it. Sending is limited per project: one code per number every `ResendSeconds` (default 60), `SendsPerPhonePerHour` (default 5), `SendsPerIpPerHour` from one client address (default 20), and `SendsPerProjectPerHour` in all (default 1000), which caps the bill if someone tries to send codes to many numbers. Behind a proxy, set `Anchorbase:Proxy` so the client address is the real one. Numbers must be in international form (`+64 21 000 0000`); they are stored in E.164 (`+64210000000`).
 
 ## Octa, the assistant
 
@@ -181,6 +205,21 @@ Anchorbase signs in to a server before it keeps it, and keeps the password encry
 Each organisation can be held to limits with `PUT /v1/admin/orgs/{orgId}/limits`: `allowedRegions` (its projects can be created in, or moved to, only these), `maxProjects`, `maxRowsPerProject` and `maxStorageBytesPerProject`. Leave one out for no limit. Projects made with the admin key belong to no organisation and have no limits.
 
 Every database records the region that first used it. A server whose `Anchorbase:Region` differs refuses to start (or to open that project's database) instead of serving data from the wrong region.
+
+## The admin dashboard
+
+`/admin` shows the region's projects, organisations, people, database servers, backups and the admin's own log, with the controls to run them: pause a project's agents or one key, stop every agent in the region, check a project's audit chain, back up or delete a project, restore a deleted one, suspend a person, sign someone out everywhere, and change an organisation's limits. Every action is kept in the admin log (`GET /v1/admin/log`) with who did it and from where. It never shows a project's rows, files or audit entries.
+
+Open it with the admin key (kept in the browser tab only), or let named people in with their own accounts:
+
+```json
+"Anchorbase": {
+  "PlatformAdmins": [ "ops@example.com" ],
+  "PlatformAdminsNeedStrongSignIn": true
+}
+```
+
+Those accounts must have signed in with an authenticator code or SSO, unless `PlatformAdminsNeedStrongSignIn` is false. A suspended account cannot sign in by any route, and its sessions end at once.
 
 ## Telemetry and health
 

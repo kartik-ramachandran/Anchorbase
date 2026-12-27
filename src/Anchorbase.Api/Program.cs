@@ -57,6 +57,11 @@ builder.Services.AddScoped<SyncService>();
 builder.Services.AddScoped<AdminService>();
 builder.Services.AddScoped<HandoffService>();
 builder.Services.AddScoped<StorageService>();
+// Resumable (tus) uploads, with a sweep for unfinished ones that expire, and images resized on download.
+builder.Services.AddScoped<Anchorbase.Api.Storage.ResumableUploads>();
+builder.Services.AddSingleton<Anchorbase.Api.Storage.ResumableSweeper>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<Anchorbase.Api.Storage.ResumableSweeper>());
+builder.Services.AddSingleton<Anchorbase.Api.Storage.ImageTransformer>();
 // Files, raw import sources and lake exports: on disk, in Azure Blob storage, or in S3 (or an S3-compatible store),
 // always in this deployment's region. Each region may use a different one.
 builder.Services.AddSingleton<Anchorbase.Api.Storage.IBlobStore>(sp =>
@@ -76,9 +81,12 @@ builder.Services.AddScoped<QueryService>();
 builder.Services.AddScoped<Anchorbase.Api.Silver.SilverService>();
 builder.Services.AddScoped<Anchorbase.Api.Gold.GoldService>();
 builder.Services.AddScoped<SchemaService>();
+builder.Services.AddScoped<SchemaProposals>();
+builder.Services.AddScoped<Anchorbase.Api.Silver.AgentSql>();
 builder.Services.AddScoped<TableRecovery>();
 builder.Services.AddScoped<SqlEditor>();
 builder.Services.AddScoped<Anchorbase.Api.Auth.AppAuthService>();
+Anchorbase.Api.Auth.SmsServices.AddSms(builder.Services); // Text messages for phone sign-in: the outbox, or Twilio.
 builder.Services.AddHttpClient(Anchorbase.Api.Auth.AppAuthService.HttpClientName, c => c.Timeout = TimeSpan.FromSeconds(20)).ConfigurePrimaryHttpMessageHandler(Guarded);
 builder.Services.AddScoped<Anchorbase.Api.Functions.FunctionService>();
 // Jobs: functions run later, at a time, or on their schedule, with retries and a limit on how many run at once.
@@ -109,10 +117,12 @@ builder.Services.AddSingleton<Anchorbase.Api.Gold.GoldRefresher>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<Anchorbase.Api.Gold.GoldRefresher>());
 builder.Services.AddScoped<Anchorbase.Api.Regions.RegionClient>();
 builder.Services.AddScoped<Anchorbase.Api.Regions.RegionMover>();
+builder.Services.AddSingleton<Anchorbase.Api.Regions.IncomingTransfers>();
 builder.Services.AddScoped<Anchorbase.Api.Regions.OrgGold>();
 builder.Services.AddHttpClient(Anchorbase.Api.Regions.RegionClient.HttpClientName);
 builder.Services.AddScoped<Anchorbase.Api.Accounts.AccountService>();
 builder.Services.AddScoped<Anchorbase.Api.Accounts.SsoService>();
+builder.Services.AddScoped<Anchorbase.Api.Accounts.SamlService>();
 builder.Services.AddSingleton<Anchorbase.Api.Accounts.DomainTxtLookup>();
 builder.Services.AddSingleton<Anchorbase.Api.Accounts.EmailSender>();
 builder.Services.AddHttpClient(Anchorbase.Api.Accounts.SsoService.HttpClientName).ConfigurePrimaryHttpMessageHandler(Guarded);
@@ -172,6 +182,7 @@ builder.Services.AddScoped<AnchorService>();
 builder.Services.AddScoped<BranchService>();
 builder.Services.AddSingleton<BackupStore>();
 builder.Services.AddScoped<BackupService>();
+builder.Services.AddScoped<PlatformService>();
 builder.Services.AddAnchorbaseHealth();
 builder.Services.AddHostedService<DatabaseMaintenance>();
 builder.Services.AddSingleton<KeyMeter>();
@@ -205,6 +216,7 @@ builder.Services.AddOpenApi();
 builder.Services.AddSingleton<ClusterBus>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<ClusterBus>());
 builder.Services.AddSingleton<RealtimeHub>();
+builder.Services.AddSingleton<Anchorbase.Api.Graph.GraphChangeFeed>();
 builder.Services.AddSingleton<WebhookDispatcher>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<WebhookDispatcher>());
 builder.Services.AddHttpClient(HandoffService.HttpClientName).ConfigurePrimaryHttpMessageHandler(Guarded);
@@ -304,6 +316,7 @@ app.Use(async (http, next) =>
 app.Use(Anchorbase.Api.Security.Cors.MiddlewareAsync);
 app.UseMiddleware<KeyAuthMiddleware>();
 app.UseRateLimiter();
+app.UseWebSockets(); // GraphQL subscriptions.
 // Writes sent with an Idempotency-Key happen once; a retry gets the first answer.
 app.Use(Anchorbase.Api.Infrastructure.Idempotency.MiddlewareAsync);
 app.MapAnchorbaseApi();
@@ -313,6 +326,7 @@ app.MapMcpOAuth();
 app.MapBranches();
 app.MapBackups();
 app.MapCapacity();
+app.MapPlatformAdmin();
 app.MapSearch();
 app.MapPlatformApi();
 app.MapLayers();

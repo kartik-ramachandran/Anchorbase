@@ -110,7 +110,7 @@ export async function layerGold(body, current) {
     }) }) : null);
   detail.replaceChildren(
     h('article', { class: 'card pad' },
-      h('div', { class: 'proposal-head' }, icon('stack', 16), h('strong', null, pick), h('span', { class: 'hint' }, ` from ${view.definition.source}`),
+      h('div', { class: 'proposal-head' }, icon('stack', 16), h('strong', null, pick), h('span', { class: 'hint' }, ` from ${view.definition.source}${(view.definition.joins || []).map((j) => ` joined to ${j.table} by ${j.field}`).join('')}`),
         h('div', { class: 'spacer' }), tools),
       view.description ? h('p', { class: 'hint' }, view.description) : null,
       h('div', { class: 'hint' }, `Built to audit entry #${read.data?.builtToSeq} · hash `, h('code', null, (read.data?.builtToHash || '').slice(0, 16) + '\u2026'),
@@ -121,11 +121,12 @@ export async function layerGold(body, current) {
 }
 
 export function goldDrawer() {
-  drawer('New gold table', 'An aggregate over one table, kept up to date from the audit log as rows change.', async ({ body, foot, close }) => {
+  drawer('New gold table', 'An aggregate over a table (and the tables it refers to), kept up to date from the audit log as rows change.', async ({ body, foot, close }) => {
     const cols = (await api('GET', P('/collections'))).data || [];
     const name = h('input', { id: 'g-name', type: 'text', placeholder: 'e.g. revenue_by_country' });
     const source = h('select', { id: 'g-source' }, cols.map((c) => h('option', { value: c.name }, c.name)));
     const groupBy = h('input', { id: 'g-group', type: 'text', placeholder: 'country, segment' });
+    const joins = h('input', { id: 'g-joins', type: 'text', placeholder: 'customer: customers' });
     const measures = h('textarea', { id: 'g-measures', rows: 4 }, 'rows: count\naverage_amount: avg amount');
     const error = h('div', { class: 'error-text', role: 'alert' });
     const submit = btn('Create', {
@@ -137,7 +138,11 @@ export function goldDrawer() {
         });
         const r = await api('POST', P('/gold'), {
           name: name.value.trim(),
-          definition: { source: source.value, groupBy: groupBy.value.split(',').map((x) => x.trim()).filter(Boolean), measures: parsed },
+          definition: {
+            source: source.value, groupBy: groupBy.value.split(',').map((x) => x.trim()).filter(Boolean), measures: parsed,
+            // "customer: customers" joins each row's customer to the customers table: then group by customer.region.
+            joins: joins.value.split(',').map((x) => x.split(':').map((y) => y.trim())).filter(([f, t]) => f && t).map(([f, t]) => ({ field: f, table: t })),
+          },
         });
         if (!r.ok) { error.textContent = r.data?.message || 'Could not create it.'; return; }
         close();
@@ -146,6 +151,7 @@ export function goldDrawer() {
       },
     });
     body.append(field('Name', name, null, 'g-name'), field('From table', source, null, 'g-source'),
+      field('Join', joins, 'Optional. A reference field and the table it points to, such as customer: customers. Then use customer.region below. Joined tables are worked out again when either table changes.', 'g-joins'),
       field('Group by', groupBy, 'Fields, separated by commas. Leave empty for one total.', 'g-group'),
       field('Measures', measures, 'One per line: name: op field. Ops: count, sum, avg, min, max.', 'g-measures'), error);
     foot.append(btn('Cancel', { onclick: close }), submit);

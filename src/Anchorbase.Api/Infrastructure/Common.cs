@@ -34,6 +34,18 @@ public sealed class AnchorOptions
     /// <summary>Platform admin key. It can create projects and nothing else; it cannot read project data.</summary>
     public string AdminKey { get; set; } = "";
 
+    /// <summary>
+    /// Email addresses of accounts that may open the admin dashboard (/admin) when signed in, besides anyone holding the
+    /// admin key. Like the key, they see and run the platform, never a project's data.
+    /// </summary>
+    public List<string> PlatformAdmins { get; set; } = [];
+
+    /// <summary>Those accounts must have signed in with a second factor or SSO to use the dashboard. On by default.</summary>
+    public bool PlatformAdminsNeedStrongSignIn { get; set; } = true;
+
+    /// <summary>Rows, audit entries or messages sent in each part when a project moves region. Files go one at a time.</summary>
+    public int MoveBatchSize { get; set; } = 2000;
+
     /// <summary>Where stored files live on disk. Keep it on a disk in this deployment's region.</summary>
     public string StorageRoot { get; set; } = "data/files";
 
@@ -81,6 +93,9 @@ public sealed class AnchorOptions
 
     public SmtpOptions Smtp { get; set; } = new();
 
+    /// <summary>Text messages, for app users who sign in by phone. See <see cref="SmsOptions"/>.</summary>
+    public SmsOptions Sms { get; set; } = new();
+
     /// <summary>
     /// Every region and the address its deployment answers on, e.g. { "nz-north": "https://nz.example.com" }.
     /// Used to send callers to the region that holds a project, and for one region to call another.
@@ -104,6 +119,9 @@ public sealed class AnchorOptions
 
     public LakeOptions Lake { get; set; } = new();
 
+    /// <summary>Resumable uploads and image transformations. See <see cref="Anchorbase.Api.Storage.StorageOptions"/>.</summary>
+    public Anchorbase.Api.Storage.StorageOptions Storage { get; set; } = new();
+
     /// <summary>Where signed audit anchors are published. See <see cref="AnchorPublishOptions"/>.</summary>
     public AnchorPublishOptions Anchors { get; set; } = new();
 
@@ -111,6 +129,9 @@ public sealed class AnchorOptions
     public BackupOptions Backups { get; set; } = new();
 
     public EmbeddingOptions Embeddings { get; set; } = new();
+
+    /// <summary>Limits on GraphQL subscriptions (WebSockets). See <see cref="Graph.GraphQLOptions"/>.</summary>
+    public Graph.GraphQLOptions GraphQL { get; set; } = new();
 
     /// <summary>Octa, the studio's assistant: which model answers it.</summary>
     public AssistantOptions Assistant { get; set; } = new();
@@ -423,6 +444,57 @@ public sealed class SmtpOptions
     public string From { get; set; } = "Anchorbase <no-reply@anchorbase.local>";
     public bool UseTls { get; set; } = true;
     public string OutboxFolder { get; set; } = "data/outbox";
+}
+
+/// <summary>
+/// Text messages (Anchorbase:Sms): the one-time codes app users sign in with by phone. Provider "outbox" (the default)
+/// keeps them in a folder instead of sending them; "twilio" sends them. The limits apply to every project here.
+/// </summary>
+public sealed class SmsOptions
+{
+    /// <summary>outbox or twilio.</summary>
+    public string Provider { get; set; } = "outbox";
+
+    /// <summary>Where the outbox provider writes messages.</summary>
+    public string OutboxFolder { get; set; } = "data/sms-outbox";
+
+    public TwilioOptions Twilio { get; set; } = new();
+
+    /// <summary>How long a code works, in minutes.</summary>
+    public int CodeMinutes { get; set; } = 5;
+
+    /// <summary>Wrong tries a code allows before it stops working.</summary>
+    public int MaxAttempts { get; set; } = 5;
+
+    /// <summary>The wait before another code goes to the same number, in seconds.</summary>
+    public int ResendSeconds { get; set; } = 60;
+
+    /// <summary>The most codes one number gets in an hour, per project.</summary>
+    public int SendsPerPhonePerHour { get; set; } = 5;
+
+    /// <summary>The most codes asked for from one client address in an hour, per project.</summary>
+    public int SendsPerIpPerHour { get; set; } = 20;
+
+    /// <summary>The most codes one project sends in an hour, from everyone together. Caps the cost of an attack from many addresses.</summary>
+    public int SendsPerProjectPerHour { get; set; } = 1000;
+}
+
+/// <summary>Twilio's Messages API. The auth token is a secret: keep it in a secret store, not in appsettings.json.</summary>
+public sealed class TwilioOptions
+{
+    /// <summary>The account SID, AC….</summary>
+    public string? AccountSid { get; set; }
+
+    public string? AuthToken { get; set; }
+
+    /// <summary>The number messages come from, in E.164 (+1…). Or set <see cref="MessagingServiceSid"/> instead.</summary>
+    public string? From { get; set; }
+
+    /// <summary>A messaging service, MG…: Twilio picks the sending number. Used instead of From when set.</summary>
+    public string? MessagingServiceSid { get; set; }
+
+    /// <summary>Twilio's API address. Change it only for a proxy or a test double.</summary>
+    public string ApiBase { get; set; } = "https://api.twilio.com";
 }
 
 public static class Clock

@@ -17,3 +17,6 @@ node_modules/
 /src/Anchorbase.Api/[Dd]ata/files/
 /src/Anchorbase.Api/[Dd]ata/keys/
 /src/Anchorbase.Api/[Dd]ata/outbox/
+
+# Claude Code worktrees for parallel work
+.claude/worktrees/

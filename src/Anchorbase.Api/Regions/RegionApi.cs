@@ -80,6 +80,50 @@ public static class RegionApi
             return Results.Ok(new { entries, head });
         }).WithMetadata(new Microsoft.AspNetCore.Mvc.DisableRequestSizeLimitAttribute());
 
+        // A project moving here in parts (RegionMover.SendInPartsAsync): kept on disk until "finish".
+        var transfers = internalApi.MapGroup("/projects/transfers");
+        transfers.MapPost("", async (ProjectBundle meta, IncomingTransfers incoming, CancellationToken ct) =>
+            Results.Json(new { transfer = await incoming.StartAsync(meta, ct) }, statusCode: 201));
+        transfers.MapPost("/{transfer}/records", async (string transfer, List<Domain.RecordRow> items, IncomingTransfers incoming, CancellationToken ct) =>
+        {
+            await incoming.AppendAsync(transfer, "records", items, ct);
+            return Results.Ok(new { received = items.Count });
+        }).WithMetadata(new Microsoft.AspNetCore.Mvc.DisableRequestSizeLimitAttribute());
+        transfers.MapPost("/{transfer}/audit", async (string transfer, List<Domain.AuditEntry> items, IncomingTransfers incoming, CancellationToken ct) =>
+        {
+            await incoming.AppendAsync(transfer, "audit", items, ct);
+            return Results.Ok(new { received = items.Count });
+        }).WithMetadata(new Microsoft.AspNetCore.Mvc.DisableRequestSizeLimitAttribute());
+        transfers.MapPost("/{transfer}/messages", async (string transfer, List<Domain.StreamMessage> items, IncomingTransfers incoming, CancellationToken ct) =>
+        {
+            await incoming.AppendAsync(transfer, "messages", items, ct);
+            return Results.Ok(new { received = items.Count });
+        }).WithMetadata(new Microsoft.AspNetCore.Mvc.DisableRequestSizeLimitAttribute());
+        transfers.MapPut("/{transfer}/files", async (string transfer, string kind, string name, HttpContext http, IncomingTransfers incoming, CancellationToken ct) =>
+        {
+            await incoming.SaveFileAsync(transfer, kind, name, http.Request.Body, ct);
+            return Results.Ok(new { received = name });
+        }).WithMetadata(new Microsoft.AspNetCore.Mvc.DisableRequestSizeLimitAttribute());
+        transfers.MapPost("/{transfer}/finish", async (string transfer, IncomingTransfers incoming, Data.ProjectDatabases databases, IServiceScopeFactory scopes, CancellationToken ct) =>
+        {
+            var meta = incoming.Meta(transfer);
+            await using (var home = databases.OpenHome())
+            {
+                if (!await home.ProjectPlacements.AnyAsync(x => x.ProjectId == meta.Project.Id, ct))
+                    await databases.CreateDatabaseAsync(meta.Project.Id, ct);
+            }
+
+            using var scope = Data.ProjectScopes.CreateProjectScope(scopes, meta.Project.Id);
+            var (entries, head) = await scope.ServiceProvider.GetRequiredService<RegionMover>().ReceiveAsync(meta, incoming.Parts(transfer), ct);
+            incoming.Drop(transfer);
+            return Results.Ok(new { entries, head });
+        });
+        transfers.MapDelete("/{transfer}", (string transfer, IncomingTransfers incoming) =>
+        {
+            incoming.Drop(transfer);
+            return Results.NoContent();
+        });
+
         internalApi.MapGet("/orgs/{orgId}/gold/{view}", async (string orgId, string view, string userId, OrgGold reports, CancellationToken ct) =>
             Results.Ok(await reports.LocalAsync(userId, orgId, view, ct)));
     }

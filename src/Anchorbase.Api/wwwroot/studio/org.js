@@ -93,79 +93,7 @@ export async function viewOrg(main, current) {
   if (state.orgTab === 'sso') {
     const res = await api('GET', `/v1/orgs/${enc(org.id)}/sso`);
     if (!current()) return;
-    const cfg = res.data;
-    const owner = org.role === 'owner';
-    const issuer = h('input', { id: 'sso-issuer', type: 'text', value: cfg.issuer || '', placeholder: 'https://login.microsoftonline.com/<tenant-id>/v2.0', disabled: !owner });
-    const clientId = h('input', { id: 'sso-client', type: 'text', value: cfg.clientId || '', disabled: !owner });
-    const secret = h('input', { id: 'sso-secret', type: 'password', autocomplete: 'off', placeholder: cfg.hasSecret ? 'Saved. Leave empty to keep it.' : 'Client secret', disabled: !owner });
-    const domains = h('input', { id: 'sso-domains', type: 'text', value: cfg.domains.join(', '), placeholder: 'example.com, example.co.nz', disabled: !owner });
-    let enforced = cfg.enforced;
-    let defaultRole = cfg.defaultRole || 'member';
-    const error = h('div', { class: 'error-text', role: 'alert' });
-    const save = btn(cfg.enabled ? 'Save changes' : 'Turn on single sign-on', {
-      kind: 'primary', disabled: !owner,
-      onclick: async () => {
-        error.textContent = '';
-        save.disabled = true;
-        const r = await api('PUT', `/v1/orgs/${enc(org.id)}/sso`, {
-          issuer: issuer.value.trim(), clientId: clientId.value.trim(), clientSecret: secret.value.trim() || undefined,
-          domains: domains.value.split(/[,\s]+/).filter(Boolean), enforced, defaultRole,
-        });
-        save.disabled = false;
-        if (!r.ok) { error.textContent = r.data?.message || 'Could not save.'; return; }
-        toast('Single sign-on saved.');
-        Object.assign(org, { ssoEnabled: r.data.ssoEnabled, ssoEnforced: r.data.ssoEnforced });
-        show();
-      },
-    });
-    const remove = h('span');
-    if (cfg.enabled && owner) {
-      remove.append(btn('Turn off', {
-        kind: 'danger',
-        onclick: () => confirmInline(remove, 'Turn off SSO', async () => {
-          const r = await api('DELETE', `/v1/orgs/${enc(org.id)}/sso`);
-          toast(r.ok ? 'Single sign-on is off. People sign in with passwords.' : r.data?.message || 'Could not turn it off.');
-          show();
-        }),
-      }));
-    }
-
-    body.replaceChildren(h('div', { class: 'two-col sso-grid' },
-      h('div', { class: 'card pad' },
-        h('h3', null, cfg.enabled ? 'Single sign-on is on' : 'Set up single sign-on'),
-        h('p', { class: 'hint' }, 'People with an email on your domains sign in through your identity provider. Anyone new joins this organisation automatically.'),
-        owner ? null : h('div', { class: 'warning' }, 'Only an owner can change these settings.'),
-        field('Issuer URL', issuer, 'From your provider. It must serve /.well-known/openid-configuration.', 'sso-issuer'),
-        field('Client ID', clientId, null, 'sso-client'),
-        field('Client secret', secret, 'Stored encrypted.', 'sso-secret'),
-        field('Email domains', domains, 'Comma separated. A domain can belong to one organisation only.', 'sso-domains'),
-        h('div', { class: 'group' }, h('div', { class: 'field' }, 'People new to the organisation join as'),
-          seg([{ value: 'member', label: 'member' }, { value: 'admin', label: 'admin' }], defaultRole, (v) => {
-            defaultRole = v;
-            const segEl = body.querySelector('.sso-role .seg');
-            segEl?.querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(b.textContent === v)));
-          }, 'Default role')),
-        h('div', { class: 'group' }, toggle('Require single sign-on', enforced, (v) => { enforced = v; },
-          'People on these domains can no longer sign in with a password. You need an address on one of them yourself.')),
-        error,
-        h('div', { class: 'row-gap' }, save, remove)),
-      h('div', { class: 'stack' },
-        (cfg.verification || []).length ? domainProof(org, cfg, owner) : null,
-        h('div', { class: 'card pad' },
-          h('h3', null, 'In your identity provider'),
-          h('p', { class: 'hint' }, 'Register a web application with this redirect URI, then copy its client ID and secret here.'),
-          copyField('Redirect URI', cfg.redirectUri),
-          cfg.enabled ? copyField('Sign-in link for your people', cfg.startUrl) : null,
-          cfg.enabled ? h('div', { class: 'row-gap' }, h('a', { class: 'btn small', href: cfg.startUrl, target: '_blank', rel: 'noopener' }, 'Test sign-in in a new tab')) : null),
-        h('div', { class: 'card pad' },
-          h('h3', null, 'Issuer URLs'),
-          h('dl', { class: 'kv issuers' },
-            h('dt', null, 'Entra ID'), h('dd', { class: 'mono' }, 'https://login.microsoftonline.com/<tenant-id>/v2.0'),
-            h('dt', null, 'Okta'), h('dd', { class: 'mono' }, 'https://<your-org>.okta.com'),
-            h('dt', null, 'Google'), h('dd', { class: 'mono' }, 'https://accounts.google.com'),
-            h('dt', null, 'Auth0'), h('dd', { class: 'mono' }, 'https://<tenant>.auth0.com'),
-            h('dt', null, 'Keycloak'), h('dd', { class: 'mono' }, 'https://<host>/realms/<realm>'))))));
-    body.querySelector('.group .seg')?.parentElement.classList.add('sso-role');
+    ssoSettings(body, org, res.data);
     return;
   }
 
@@ -290,6 +218,154 @@ export function inviteDrawer() {
       error);
     foot.append(btn('Close', { onclick: close }), submit);
   });
+}
+
+/**
+ * Single sign-on settings: OpenID Connect or SAML 2.0, the domains it covers, the default role and enforcement, and
+ * what to copy into the identity provider. Only an owner can change them.
+ */
+function ssoSettings(body, org, cfg) {
+  const owner = org.role === 'owner';
+  const saml = cfg.saml || {};
+  let protocol = cfg.protocol || 'oidc';
+  let enforced = cfg.enforced;
+  let defaultRole = cfg.defaultRole || 'member';
+
+  // OpenID Connect
+  const issuer = h('input', { id: 'sso-issuer', type: 'text', value: cfg.issuer || '', placeholder: 'https://login.microsoftonline.com/<tenant-id>/v2.0', disabled: !owner });
+  const clientId = h('input', { id: 'sso-client', type: 'text', value: cfg.clientId || '', disabled: !owner });
+  const secret = h('input', { id: 'sso-secret', type: 'password', autocomplete: 'off', placeholder: cfg.hasSecret ? 'Saved. Leave empty to keep it.' : 'Client secret', disabled: !owner });
+  // SAML
+  const metadataUrl = h('input', { id: 'saml-metadata-url', type: 'text', value: saml.idpMetadataUrl || '', placeholder: 'https://<your-org>.okta.com/app/<app-id>/sso/saml/metadata', disabled: !owner });
+  const metadata = h('textarea', { id: 'saml-metadata', rows: '5', class: 'mono', spellcheck: 'false', placeholder: '<EntityDescriptor …>', disabled: !owner });
+  const samlSet = protocol === 'saml' && !!saml.idpEntityId;
+
+  const domains = h('input', { id: 'sso-domains', type: 'text', value: cfg.domains.join(', '), placeholder: 'example.com, example.co.nz', disabled: !owner });
+  const error = h('div', { class: 'error-text', role: 'alert' });
+  const save = btn(cfg.enabled ? 'Save changes' : 'Turn on single sign-on', {
+    kind: 'primary', disabled: !owner,
+    onclick: async () => {
+      error.textContent = '';
+      save.disabled = true;
+      const common = { protocol, domains: domains.value.split(/[,\s]+/).filter(Boolean), enforced, defaultRole };
+      const r = await api('PUT', `/v1/orgs/${enc(org.id)}/sso`, protocol === 'saml'
+        ? { ...common, metadata: metadata.value.trim() || undefined, metadataUrl: metadataUrl.value.trim() || undefined }
+        : { ...common, issuer: issuer.value.trim(), clientId: clientId.value.trim(), clientSecret: secret.value.trim() || undefined });
+      save.disabled = false;
+      if (!r.ok) { error.textContent = r.data?.message || 'Could not save.'; return; }
+      toast('Single sign-on saved.');
+      Object.assign(org, { ssoEnabled: r.data.ssoEnabled, ssoEnforced: r.data.ssoEnforced });
+      show();
+    },
+  });
+  const remove = h('span');
+  if (cfg.enabled && owner) {
+    remove.append(btn('Turn off', {
+      kind: 'danger',
+      onclick: () => confirmInline(remove, 'Turn off SSO', async () => {
+        const r = await api('DELETE', `/v1/orgs/${enc(org.id)}/sso`);
+        toast(r.ok ? 'Single sign-on is off. People sign in with passwords.' : r.data?.message || 'Could not turn it off.');
+        show();
+      }),
+    }));
+  }
+
+  const providerFields = h('div', { class: 'stack' });
+  const providerHelp = h('div', { class: 'stack' });
+  const switchedNote = h('div', { class: 'warning', hidden: true });
+
+  function drawProvider() {
+    const active = (cfg.protocol || 'oidc') === protocol && cfg.enabled;
+    switchedNote.hidden = !cfg.enabled || active;
+    switchedNote.textContent = protocol === 'saml'
+      ? 'Saving switches this organisation from OpenID Connect to SAML.'
+      : 'Saving switches this organisation from SAML to OpenID Connect.';
+    if (protocol === 'saml') {
+      providerFields.replaceChildren(
+        field('Metadata URL', metadataUrl, 'From your provider. Read again each time you save, so a new signing certificate is picked up.', 'saml-metadata-url'),
+        field('Or paste the metadata XML', metadata, samlSet ? 'Leave both empty to keep the provider set up now.' : 'Use this when your provider gives a file to download.', 'saml-metadata'),
+        samlSet ? samlProvider(saml) : null);
+      providerHelp.replaceChildren(
+        h('div', { class: 'card pad' },
+          h('h3', null, 'In your identity provider'),
+          h('p', { class: 'hint' }, 'Add a SAML app with these values, or give it the metadata URL. Send the email address as the NameID or as an email attribute.'),
+          copyField('Entity ID (audience)', saml.entityId),
+          copyField('ACS URL (reply URL)', saml.acsUrl),
+          copyField('Metadata URL', saml.metadataUrl),
+          testSignIn(cfg, active)),
+        h('div', { class: 'card pad' },
+          h('h3', null, 'Where to find the metadata'),
+          h('dl', { class: 'kv issuers' },
+            h('dt', null, 'Entra ID'), h('dd', null, 'Enterprise application, Single sign-on: App Federation Metadata URL'),
+            h('dt', null, 'Okta'), h('dd', null, 'Application, Sign On: Metadata URL'),
+            h('dt', null, 'Google'), h('dd', null, 'Admin console, Web and mobile apps: Download metadata, then paste it'),
+            h('dt', null, 'OneLogin'), h('dd', null, 'Application, More Actions: SAML Metadata'))));
+    } else {
+      providerFields.replaceChildren(
+        field('Issuer URL', issuer, 'From your provider. It must serve /.well-known/openid-configuration.', 'sso-issuer'),
+        field('Client ID', clientId, null, 'sso-client'),
+        field('Client secret', secret, 'Stored encrypted.', 'sso-secret'));
+      providerHelp.replaceChildren(
+        h('div', { class: 'card pad' },
+          h('h3', null, 'In your identity provider'),
+          h('p', { class: 'hint' }, 'Register a web application with this redirect URI, then copy its client ID and secret here.'),
+          copyField('Redirect URI', cfg.redirectUri),
+          testSignIn(cfg, active)),
+        h('div', { class: 'card pad' },
+          h('h3', null, 'Issuer URLs'),
+          h('dl', { class: 'kv issuers' },
+            h('dt', null, 'Entra ID'), h('dd', { class: 'mono' }, 'https://login.microsoftonline.com/<tenant-id>/v2.0'),
+            h('dt', null, 'Okta'), h('dd', { class: 'mono' }, 'https://<your-org>.okta.com'),
+            h('dt', null, 'Google'), h('dd', { class: 'mono' }, 'https://accounts.google.com'),
+            h('dt', null, 'Auth0'), h('dd', { class: 'mono' }, 'https://<tenant>.auth0.com'),
+            h('dt', null, 'Keycloak'), h('dd', { class: 'mono' }, 'https://<host>/realms/<realm>'))));
+    }
+  }
+
+  const protocolSeg = h('div', { class: 'group' }, h('div', { class: 'field' }, 'Your identity provider speaks'),
+    seg([{ value: 'oidc', label: 'OpenID Connect' }, { value: 'saml', label: 'SAML 2.0' }], protocol, (v) => { protocol = v; drawProvider(); }, 'Protocol'));
+  if (!owner) protocolSeg.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+
+  body.replaceChildren(h('div', { class: 'two-col sso-grid' },
+    h('div', { class: 'card pad' },
+      h('h3', null, cfg.enabled ? `Single sign-on is on (${(cfg.protocol || 'oidc') === 'saml' ? 'SAML' : 'OpenID Connect'})` : 'Set up single sign-on'),
+      h('p', { class: 'hint' }, 'People with an email on your domains sign in through your identity provider. Anyone new joins this organisation automatically.'),
+      owner ? null : h('div', { class: 'warning' }, 'Only an owner can change these settings.'),
+      protocolSeg,
+      providerFields,
+      field('Email domains', domains, 'Comma separated. A domain can belong to one organisation only.', 'sso-domains'),
+      h('div', { class: 'group sso-role' }, h('div', { class: 'field' }, 'People new to the organisation join as'),
+        seg([{ value: 'member', label: 'member' }, { value: 'admin', label: 'admin' }], defaultRole, (v) => { defaultRole = v; }, 'Default role')),
+      h('div', { class: 'group' }, toggle('Require single sign-on', enforced, (v) => { enforced = v; },
+        'People on these domains can no longer sign in with a password. You need an address on one of them yourself.')),
+      switchedNote,
+      error,
+      h('div', { class: 'row-gap' }, save, remove)),
+    h('div', { class: 'stack' },
+      (cfg.verification || []).length ? domainProof(org, cfg, owner) : null,
+      providerHelp)));
+  drawProvider();
+}
+
+/** The SAML provider set up now: who it is, where people sign in, and the certificates its responses must be signed with. */
+function samlProvider(saml) {
+  return h('div', { class: 'stack' },
+    h('dl', { class: 'kv issuers' },
+      h('dt', null, 'Entity ID'), h('dd', { class: 'mono' }, saml.idpEntityId),
+      h('dt', null, 'Sign-in URL'), h('dd', { class: 'mono' }, saml.idpSsoUrl)),
+    ...(saml.certificates || []).map((c) => h('div', { class: 'domain-proof' },
+      h('div', { class: 'row-gap' }, h('strong', null, 'Signing certificate'),
+        pill(c.expired ? 'expired' : `until ${fmtTime(c.notAfter)}`, c.expired ? 'warn' : 'ok')),
+      h('div', { class: 'hint' }, c.subject),
+      copyField('SHA-256 fingerprint', c.fingerprint))));
+}
+
+/** Opens the sign-in link in a new tab, once the settings shown are the ones in use. */
+function testSignIn(cfg, active) {
+  if (!cfg.enabled || !active) return null;
+  return h('div', { class: 'stack' },
+    copyField('Sign-in link for your people', cfg.startUrl),
+    h('div', { class: 'row-gap' }, h('a', { class: 'btn small', href: cfg.startUrl, target: '_blank', rel: 'noopener' }, 'Test sign-in in a new tab')));
 }
 
 /** The organisation's own log (members, roles, sign-ins, SSO, projects), its download, and where it streams. */

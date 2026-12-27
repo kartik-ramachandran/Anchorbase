@@ -363,6 +363,10 @@ public sealed class SilverService(AnchorDb db, ProjectWriter writer, IDataProtec
         await using var conn = new NpgsqlConnection(db.Database.GetConnectionString());
         await conn.OpenAsync(ct);
         var sql = $"DROP SCHEMA IF EXISTS {Quote(project.SilverSchema)} CASCADE;";
+        // Each agent's own reader and its views go too (AgentSql).
+        foreach (var agent in await db.AgentSqlRoles.Where(r => r.ProjectId == project.Id).Select(r => r.Role).ToListAsync(ct))
+            sql += $"DROP SCHEMA IF EXISTS {Quote(agent)} CASCADE; DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{agent}') THEN EXECUTE 'DROP OWNED BY {Quote(agent).Replace("'", "''")}'; EXECUTE 'DROP ROLE {Quote(agent).Replace("'", "''")}'; END IF; END $$;";
+        await db.AgentSqlRoles.Where(r => r.ProjectId == project.Id).ExecuteDeleteAsync(ct);
         if (project.SilverRole is { } role)
             sql += $"DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN EXECUTE 'DROP OWNED BY {Quote(role).Replace("'", "''")}'; EXECUTE 'DROP ROLE {Quote(role).Replace("'", "''")}'; END IF; END $$;";
         await using var cmd = new NpgsqlCommand(sql, conn);
@@ -397,11 +401,16 @@ public sealed class SilverService(AnchorDb db, ProjectWriter writer, IDataProtec
     {
         if (string.IsNullOrWhiteSpace(sql)) throw new ApiError(422, "invalid", "Send a query.");
         var creds = await CredentialsAsync(projectId, ct);
-        maxRows = Math.Clamp(maxRows, 1, unlimited ? 100_000 : 5000);
+        return await RunReadAsync(creds.ConnectionString, sql, Math.Clamp(maxRows, 1, unlimited ? 100_000 : 5000), ct);
+    }
+
+    /// <summary>Runs one read-only statement on a connection (a reader role's), up to <paramref name="maxRows"/> rows.</summary>
+    public static async Task<SqlResult> RunReadAsync(string connectionString, string sql, int maxRows, CancellationToken ct)
+    {
         var started = System.Diagnostics.Stopwatch.StartNew();
         try
         {
-            await using var conn = new NpgsqlConnection(creds.ConnectionString);
+            await using var conn = new NpgsqlConnection(connectionString);
             await conn.OpenAsync(ct);
             await using var tx = await conn.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, ct);
             await using var cmd = new NpgsqlCommand(sql, conn, tx) { CommandTimeout = 20 };

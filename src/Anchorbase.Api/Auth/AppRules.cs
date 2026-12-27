@@ -14,8 +14,8 @@ namespace Anchorbase.Api.Auth;
 /// user's id in its owner field whatever the app sends. AnonRead: what someone not signed in (the publishable key) reads.
 /// </summary>
 /// <remarks>
-/// Policies go further, in the REST filter syntax with the user's values filled in: <c>{user.id}</c>, <c>{user.email}</c>
-/// and <c>{claims.name}</c> (claims are set by the project, never by the user). ReadWhere: which rows a signed-in user
+/// Policies go further, in the REST filter syntax with the user's values filled in: <c>{user.id}</c>, <c>{user.email}</c>,
+/// <c>{user.phone}</c> (E.164, once confirmed) and <c>{claims.name}</c> (claims are set by the project, never by the user). ReadWhere: which rows a signed-in user
 /// sees, and so may change (like RLS USING), e.g. <c>team_id=eq.{claims.team}</c>. AnonWhere: which rows someone not
 /// signed in sees, e.g. <c>published=eq.true</c>. CheckWhere: what a row must be after an insert or update (like RLS
 /// WITH CHECK), e.g. <c>status=in.(draft,submitted)</c>.
@@ -41,6 +41,9 @@ public sealed record AppUserContext(string? UserId, string? Email, string Aal, b
     public IReadOnlyDictionary<string, JsonNode?> Claims { get; init; } = new Dictionary<string, JsonNode?>();
 
     public IReadOnlyDictionary<string, AppBucketRule> Buckets { get; init; } = new Dictionary<string, AppBucketRule>();
+
+    /// <summary>The user's confirmed phone number in E.164, or null.</summary>
+    public string? Phone { get; init; }
 
     public bool SignedIn => UserId is not null;
 
@@ -144,6 +147,7 @@ public static partial class AppRules
             {
                 "user.id" => app.UserId,
                 "user.email" => app.Email,
+                "user.phone" => app.Phone,
                 var c when c.StartsWith("claims.", StringComparison.Ordinal) => Claim(app, c[7..]),
                 _ => null,
             };
@@ -164,7 +168,7 @@ public static partial class AppRules
         var other => other.ToJsonString(),
     };
 
-    [System.Text.RegularExpressions.GeneratedRegex(@"\{(user\.id|user\.email|claims\.[a-zA-Z0-9_]+)\}")]
+    [System.Text.RegularExpressions.GeneratedRegex(@"\{(user\.id|user\.email|user\.phone|claims\.[a-zA-Z0-9_]+)\}")]
     private static partial System.Text.RegularExpressions.Regex Placeholder();
 
     /// <summary>Problems with a rule's policies, when it is saved: each must be a strict filter, placeholders aside.</summary>
@@ -175,7 +179,7 @@ public static partial class AppRules
             if (string.IsNullOrWhiteSpace(text)) continue;
             if (name == "anonWhere" && text.Contains("{user.", StringComparison.Ordinal)) return $"{r.Table}: anonWhere is for people not signed in, so it cannot use {{user.…}}.";
             var sample = Placeholder().Replace(text, "x");
-            if (sample.Contains('{')) return $"{r.Table}: {name} uses a placeholder that is not {{user.id}}, {{user.email}} or {{claims.name}}.";
+            if (sample.Contains('{')) return $"{r.Table}: {name} uses a placeholder that is not {{user.id}}, {{user.email}}, {{user.phone}} or {{claims.name}}.";
             var query = new QueryCollection(QueryHelpers.ParseQuery(sample));
             if (RestQuery.StrictProblem(query) is { } problem) return $"{r.Table}: {name} is not valid: {problem}.";
             try { RestQuery.Parse(query, 1); }
@@ -229,7 +233,7 @@ public static partial class AppRules
             throw new ApiError(403, "policy", $"This row would not meet the table's policy ({check}).");
     }
 
-    private static readonly string[] AppPaths = ["collections", "graphql", "realtime", "sync", "functions", "auth", "buckets"];
+    private static readonly string[] AppPaths = ["collections", "graphql", "realtime", "sync", "functions", "auth", "buckets", "storage"];
 
     /// <summary>
     /// App users reach rows, GraphQL, realtime and functions (and sign-in); the rest of the API is for keys and the studio.
@@ -238,11 +242,14 @@ public static partial class AppRules
     public static bool PathAllowed(HttpRequest request)
     {
         var parts = request.Path.Value?.Split('/', StringSplitOptions.RemoveEmptyEntries) ?? [];
+        // Downloads, transformed images and resumable uploads, which check the bucket rules themselves.
+        if (parts.Length >= 3 && parts[0] == "storage" && parts[1] == "v1") return true;
         if (parts.Length < 4 || parts[0] != "v1" || parts[1] != "projects") return false;
         var area = parts[3];
         if (!AppPaths.Contains(area)) return false;
         if (area == "sync") return parts.Length == 5 && parts[4] == "pull";
         if (area == "functions") return parts.Length >= 6 && parts[5] == "invoke";
+        if (area == "storage") return parts.Length >= 6 && parts[4] == "upload" && parts[5] == "resumable";
         if (area == "buckets")
         {
             // Files, as the bucket rules allow; never making or deleting buckets.

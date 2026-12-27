@@ -21,11 +21,7 @@ public static class CapacityApi
 
     public static void MapCapacity(this WebApplication app)
     {
-        static void RequireAdmin(HttpContext http)
-        {
-            if (Security.Access.GetPrincipal(http) is not { Kind: Security.PrincipalKind.Admin })
-                throw new ApiError(403, "forbidden", "Send the platform admin key.");
-        }
+        static Security.Principal RequireAdmin(HttpContext http) => Security.PlatformAdmin.Require(http);
 
         app.MapGet("/v1/admin/servers", async (HttpContext http, ProjectDatabases databases, CancellationToken ct) =>
         {
@@ -61,6 +57,7 @@ public static class CapacityApi
             };
             var version = await databases.TestServerAsync(server, ct);
             await using var home = databases.OpenHome();
+            await LogAsync(http, "server.added", name, $"{server.Host}:{server.Port}");
             var old = await home.DatabaseServers.SingleOrDefaultAsync(s => s.Name == name, ct);
             if (old is not null) { server.CreatedAt = old.CreatedAt; home.DatabaseServers.Remove(old); await home.SaveChangesAsync(ct); }
             home.DatabaseServers.Add(server);
@@ -77,6 +74,7 @@ public static class CapacityApi
             if (used > 0) throw new ApiError(409, "in_use", $"{used} project(s) live on '{name}'. Move or delete them first.");
             home.DatabaseServers.Remove(server);
             await home.SaveChangesAsync(ct);
+            await LogAsync(http, "server.removed", name, null);
             return Results.NoContent();
         });
 
@@ -91,7 +89,7 @@ public static class CapacityApi
         app.MapPut("/v1/admin/orgs/{orgId}/limits", async (string orgId, LimitsBody body, HttpContext http, ControlDb control, QuotaService quotas,
             IOptions<AnchorOptions> options, CancellationToken ct) =>
         {
-            RequireAdmin(http);
+            var admin = RequireAdmin(http);
             var org = await control.Organizations.SingleOrDefaultAsync(o => o.Id == orgId, ct) ?? throw new ApiError(404, "not_found", "No such organisation.");
             if (body.MaxProjects is < 0 || body.MaxRowsPerProject is < 0 || body.MaxStorageBytesPerProject is < 0)
                 throw new ApiError(422, "invalid", "Limits cannot be negative.");
@@ -103,6 +101,7 @@ public static class CapacityApi
             org.MaxRowsPerProject = body.MaxRowsPerProject;
             org.MaxStorageBytesPerProject = body.MaxStorageBytesPerProject;
             OrgAudit.Add(control, orgId, "admin", "Platform admin", "org.limits_changed", orgId, System.Text.Json.JsonSerializer.Serialize(Limits(org)));
+            Security.PlatformAdmin.Log(control, http, admin, "org.limits_changed", orgId, System.Text.Json.JsonSerializer.Serialize(Limits(org)));
             await control.SaveChangesAsync(ct);
             await foreach (var projectId in control.Directory.Where(d => d.OrganizationId == orgId).Select(d => d.ProjectId).AsAsyncEnumerable().WithCancellation(ct))
                 quotas.Forget(projectId);
@@ -114,6 +113,13 @@ public static class CapacityApi
             await Security.Access.ForProjectAsync(http, db, options.Value, projectId, ownerOnly: true);
             return Results.Ok(await quotas.UsageAsync(projectId, ct));
         });
+    }
+
+    private static async Task LogAsync(HttpContext http, string action, string target, string? detail)
+    {
+        var control = http.RequestServices.GetRequiredService<ControlDb>();
+        Security.PlatformAdmin.Log(control, http, Security.PlatformAdmin.Require(http), action, target, detail);
+        await control.SaveChangesAsync(http.RequestAborted);
     }
 
     private static LimitsBody Limits(Organization org) =>

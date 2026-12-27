@@ -221,6 +221,13 @@ tbody tr:last-child td { border-bottom: none; }
 .row-actions .btn + .btn { margin-left: 6px; }
 .files .file-name { font-family: var(--mono); font-size: 12.5px; }
 .files td { vertical-align: middle; }
+.files .file-thumb { display: inline-block; width: 28px; height: 28px; margin-right: 8px; vertical-align: middle; border-radius: 6px; object-fit: cover; background: var(--panel-2); }
+.uploads:empty { display: none; }
+.uploads { display: grid; gap: 6px; padding: 8px 14px; border-bottom: 1px solid var(--border); }
+.upload-item { display: grid; grid-template-columns: minmax(0, 1fr) minmax(80px, 220px) auto auto; align-items: center; gap: 10px; font-size: 13px; }
+.upload-item .file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 12.5px; }
+.upload-item progress { width: 100%; height: 8px; accent-color: var(--accent); }
+.inline-fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 
 /* ---------------------------------------------------------------- Drawer */
 .overlay { position: fixed; inset: 0; z-index: 50; background: rgba(0, 0, 0, 0.45); }
@@ -1288,3 +1295,25 @@ tr.paused-key td:first-child strong { color: var(--muted); }
 .usage-row { display: grid; gap: 6px; }
 .usage-label { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; font-weight: 500; }
 .progress.near .progress-fill { background: var(--warn); }
+
+/* ---------------------------------------------------------------- Admin dashboard (/admin) */
+.admin-signin { max-width: 520px; margin: 12vh auto 0; }
+.admin-signin h1 { font-size: 1.4rem; margin: 0; }
+.admin-table tr.clickable { cursor: pointer; }
+.admin-table tr.clickable:hover td, .admin-table tr.clickable:focus-visible td { background: var(--hover); }
+.admin-table td .hint { font-size: .82rem; }
+.admin .kill-switch input, .admin-search { min-width: 240px; }
+.admin-status { margin: 10px 0 4px; min-height: 1em; }
+.admin-limits, .admin-server-form { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; align-items: end; }
+.admin .drawer-body h3 { margin: 22px 0 10px; }
+.admin .drawer-body h3:first-child { margin-top: 0; }
+@media (max-width: 640px) {
+  .admin .page-actions { flex-wrap: wrap; }
+  .admin .kill-switch input, .admin-search { min-width: 0; width: 100%; }
+}
+.admin .mono { font-family: var(--mono); font-size: .85em; }
+
+/* A change to the tables an agent asked for (approvals). */
+.schema-fields { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 4px; }
+.warn-text { color: var(--warn); margin: 6px 0 0; }
+.held-preview { max-width: 100%; max-height: 260px; border-radius: 12px; border: 1px solid var(--border); margin-top: 8px; }
