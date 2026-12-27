@@ -36,7 +36,7 @@
     <PackageReference Include="OpenTelemetry.Instrumentation.Runtime" Version="1.22.0" />
     <PackageReference Include="Parquet.Net" Version="6.1.0" />
     <!-- Image transformations (MIT). The Linux native library without system dependencies, for the Debian-based image. -->
-    <PackageReference Include="SkiaSharp" Version="3.119.4" />
+    <PackageReference Include="SkiaSharp" Version="4.159.0" />
     <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" Version="3.119.4" />
     <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.5" />
   </ItemGroup>
