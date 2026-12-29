@@ -107,5 +107,5 @@ Anchorbase promises.
 
 ## License
 
-Anchorbase is licensed under the [GNU AGPL v3.0](LICENSE). By contributing, you agree that your contribution is
+Anchorbase is licensed under the [Apache License 2.0](LICENSE). By contributing, you agree that your contribution is
 licensed under the same terms.

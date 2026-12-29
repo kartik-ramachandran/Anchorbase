@@ -130,7 +130,7 @@ PostgreSQL is **not** inside the Anchorbase image. `docker compose up` starts on
 | **Several servers, one region** | More traffic, no downtime for upgrades | Run more Anchorbase containers against the same database, behind a load balancer. Nothing else to set: background work coordinates through PostgreSQL. `LISTEN` needs a direct connection or session pooling (not PgBouncer's transaction pooling). |
 | **Several regions** | Data must stay in a country | One deployment (servers, PostgreSQL, file store) per region, plus a shared control plane. Set `Regions`, `InterRegionKey` and `CookieDomain`. People sign in once and work in every region. |
 | **A dedicated region for one organisation** | A large customer wants its own database | Treat a region as a *cell*: give the organisation its own deployment (`acme-nz`), joined to the shared control plane. Their data shares no database with anyone's; load, backups and maintenance windows are theirs. Move their existing projects over with a project move. See [the gap below](#6-known-gaps) about reserving the region. |
-| **Self-hosted by the customer** | Banks, insurers, government: nothing may leave their network | They run Anchorbase themselves (AGPL-3.0): their PostgreSQL, their keys, their own control plane. You support it instead of hosting it. |
+| **Self-hosted by the customer** | Banks, insurers, government: nothing may leave their network | They run Anchorbase themselves (Apache 2.0): their PostgreSQL, their keys, their own control plane. You support it instead of hosting it. |
 
 ### Sizing
 

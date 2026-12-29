@@ -1,0 +1,5 @@
+Anchorbase
+Copyright 2026 Kartik Ramachandran
+
+The client libraries (sdk/), the CLI (tools/cli) and the VS Code extension (tools/vscode) are under the MIT
+license in each folder. Third-party code and assets are listed in THIRD-PARTY-NOTICES.md.

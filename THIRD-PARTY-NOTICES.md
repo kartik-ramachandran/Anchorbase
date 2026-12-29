@@ -62,8 +62,8 @@ build (made with esbuild) of these packages:
 | @jridgewell/sourcemap-codec | 1.6.0 | MIT |
 | @jridgewell/trace-mapping | 0.3.31 | MIT |
 
-sucrase's license is in `src/Anchorbase.Api/Functions/Vendor/sucrase.LICENSE`. The MIT and Apache-2.0 licenses permit
-use in AGPL-3.0 software; the Apache-2.0 license text is at https://www.apache.org/licenses/LICENSE-2.0.
+sucrase's license is in `src/Anchorbase.Api/Functions/Vendor/sucrase.LICENSE`. The Apache-2.0
+license text is in `LICENSE`.
 
 To rebuild it:
 

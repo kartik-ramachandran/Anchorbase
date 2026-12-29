@@ -175,4 +175,4 @@ Each test creates projects of its own. Without the two variables, the server tes
 
 ## License
 
-MIT ([LICENSE](LICENSE)). The Anchorbase server itself is AGPL-3.0.
+MIT ([LICENSE](LICENSE)). The Anchorbase server itself is Apache 2.0.

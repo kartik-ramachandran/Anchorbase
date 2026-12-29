@@ -197,4 +197,4 @@ Each test class makes its own project. The sign-in tests make many sign-in reque
 
 ## License
 
-MIT ([LICENSE](LICENSE)). The Anchorbase server itself is AGPL-3.0.
+MIT ([LICENSE](LICENSE)). The Anchorbase server itself is Apache 2.0.

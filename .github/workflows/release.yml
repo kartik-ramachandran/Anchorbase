@@ -59,7 +59,7 @@ jobs:
             type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
           labels: |
             org.opencontainers.image.title=Anchorbase
-            org.opencontainers.image.licenses=AGPL-3.0-only
+            org.opencontainers.image.licenses=Apache-2.0
 
       # sbom and provenance attach BuildKit's SBOM and SLSA provenance to the image itself.
       - name: Build and push

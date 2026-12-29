@@ -13,6 +13,7 @@ What changes for people who use or run Anchorbase. The format follows [Keep a Ch
 
 ### Changed
 
+- **The license is now Apache 2.0** instead of AGPL-3.0, for the server and everything not already MIT (the SDKs, the CLI and the VS Code extension stay MIT). Version 0.1.0 stays available under AGPL-3.0.
 - Approving a delete that has grown now answers `409 cascade_grown` and leaves the proposal pending. Before, it deleted the new rows too. Clients that approve deletes should send `confirmCascade`.
 - A dry run of a delete also returns `cascade` and `pendingProposals`.
 
@@ -35,7 +36,7 @@ The first release: a backend on PostgreSQL (or SQLite, to try it) where AI agent
 - **APIs:** REST, GraphQL with aggregates and subscriptions, MCP, Agent2Agent, realtime, streams and the Kafka protocol.
 - **Backend:** storage with resumable uploads and image resizing, edge functions and jobs, webhooks, imports, vector search, app sign-in, silver, gold and lake layers.
 - **Running it:** the studio, the admin dashboard, organisations with OpenID Connect and SAML sign-in, regions, backups, preview branches, a Helm chart and a signed container image.
-- **Clients:** SDKs for TypeScript, Python and .NET, a CLI and a VS Code extension, all MIT. The server is AGPL-3.0.
+- **Clients:** SDKs for TypeScript, Python and .NET, a CLI and a VS Code extension, all MIT. The server was released under AGPL-3.0.
 
 [Unreleased]: https://github.com/kartik-ramachandran/Anchorbase/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/kartik-ramachandran/Anchorbase/releases/tag/v0.1.0
