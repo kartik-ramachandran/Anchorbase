@@ -2,7 +2,7 @@
 
 What changes for people who use or run Anchorbase. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-29
 
 ### Added
 
@@ -22,6 +22,7 @@ What changes for people who use or run Anchorbase. The format follows [Keep a Ch
 - A change set that creates a row and others that point at it is accepted. It was refused because the new row was not there yet. List the parent first.
 - The changes in a set are always applied in the order they were sent.
 - A change set can no longer add a row that points at one the same set deletes.
+- The server reports its real version in the admin dashboard and over MCP.
 
 ### Upgrading
 
@@ -38,5 +39,5 @@ The first release: a backend on PostgreSQL (or SQLite, to try it) where AI agent
 - **Running it:** the studio, the admin dashboard, organisations with OpenID Connect and SAML sign-in, regions, backups, preview branches, a Helm chart and a signed container image.
 - **Clients:** SDKs for TypeScript, Python and .NET, a CLI and a VS Code extension, all MIT. The server was released under AGPL-3.0.
 
-[Unreleased]: https://github.com/kartik-ramachandran/Anchorbase/compare/v0.1.0...HEAD
+[0.2.0]: https://github.com/kartik-ramachandran/Anchorbase/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/kartik-ramachandran/Anchorbase/releases/tag/v0.1.0

@@ -227,7 +227,7 @@ builder.Services.ConfigureHttpJsonOptions(o =>
 
 builder.Services.AddMcpServer(options =>
     {
-        options.ServerInfo = new Implementation { Name = "anchorbase", Title = "Anchorbase", Version = "0.1.0" };
+        options.ServerInfo = new Implementation { Name = "anchorbase", Title = "Anchorbase", Version = typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "dev" };
         options.ServerInstructions = AnchorMcp.Instructions;
     })
     .WithHttpTransport(http => http.Stateless = true)
