@@ -539,3 +539,52 @@ test('a table change and a file upload an agent asked for are shown in words and
   const files = await p.api('GET', '/buckets/receipts/files');
   assert.equal(files[0].path, 'R-17.txt');
 });
+
+test('approvals show what moved under a pending change, and a delete that grew is confirmed first', async (t) => {
+  const p = await project('Studio moved parents');
+  t.after(p.cleanup);
+  await p.api('POST', '/collections', { name: 'invoices', fields: [{ name: 'customer', type: 'string', references: 'customers', onDelete: 'cascade' }, { name: 'total', type: 'number' }] });
+  const key = await p.api('POST', '/keys', { name: 'invoice agent', kind: 'agent', grants: [
+    { collection: 'invoices', read: true, write: true, requireApproval: true }, { collection: 'customers', read: true, write: true, delete: true, requireApproval: true }] });
+  const agent = (method, path, body) => call(key.secret, method, p.P(path), body);
+
+  // The policy is written in the studio.
+  const page = await studio(t, p, 'governance');
+  await page.getByRole('button', { name: 'Add policy' }).click();
+  await page.getByLabel('Stop a waiting change if these fields change').fill('customer.status');
+  await page.locator('.policy').getByRole('button', { name: 'Table' }).click();
+  await page.getByRole('option', { name: 'invoices' }).click();
+  await page.locator('.policy').getByRole('button', { name: 'Change', exact: true }).click();
+  await page.getByRole('option', { name: 'Any change' }).click();
+  await page.getByRole('button', { name: 'Save policies' }).click();
+  await page.locator('#toast', { hasText: 'Policies saved.' }).waitFor();
+  assert.deepEqual((await p.api('GET', '/governance')).policies[0].stopIfChanged, ['customer.status']);
+
+  await agent('POST', '/collections/invoices/records', { id: 'i1', data: { customer: 'c1', total: 120 }, reason: 'June hours' });
+  await agent('DELETE', '/collections/customers/records/c2');
+  await p.api('PATCH', '/collections/customers/records/c1', { data: { status: 'on_hold' } });
+  await p.api('POST', '/collections/invoices/records', { id: 'x1', data: { customer: 'c2', total: 5 } });
+
+  await page.evaluate(() => { location.hash = 'approvals'; });
+  const invoice = page.locator('article.proposal', { hasText: 'Insert into invoices' });
+  await invoice.locator('.warning', { hasText: 'has changed since this was proposed' }).waitFor();
+  const text = await invoice.innerText();
+  assert.match(text, /status: active → on_hold/);
+  assert.match(text, /does not let it apply/);
+
+  const del = page.locator('article.proposal', { hasText: 'Delete from customers' });
+  assert.match(await del.innerText(), /1 row \(1 in invoices\)\. When it was proposed it was 0/);
+  assert.ok(await del.getByRole('button', { name: 'Approve' }).isDisabled());
+  await del.getByLabel('I have seen this; include them all').check();
+  await del.getByRole('button', { name: 'Approve' }).click();
+  await del.waitFor({ state: 'detached' });
+  assert.equal((await p.api('GET', '/collections/invoices/records')).length, 0);
+
+  // Deleting a row by hand says what depends on it before asking.
+  await page.evaluate(() => { location.hash = 'tables'; });
+  await page.locator('.db-table', { hasText: 'customers' }).first().click();
+  await page.locator('td', { hasText: 'Customer c1' }).first().click();
+  await page.locator('.drawer').getByRole('button', { name: 'Delete row' }).click();
+  await page.locator('.delete-impact', { hasText: '1 pending change depends on this row' }).waitFor();
+  await page.locator('.drawer').getByRole('button', { name: 'Delete for good' }).waitFor();
+});

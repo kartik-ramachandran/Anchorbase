@@ -8,6 +8,10 @@ public sealed record RecordDto(
     string Id, string Collection, long Version, long Seq, bool Deleted, JsonNode? Data,
     DateTime UpdatedAt, string UpdatedBy)
 {
+    /// <summary>On a row just deleted, for people who approve: how many pending proposals depended on it and can no longer apply.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public int? PendingProposals { get; init; }
+
     public static RecordDto From(RecordRow r) =>
         new(r.Id, r.Collection, r.Version, r.Seq, r.Deleted, Json.Parse(r.DataJson), r.UpdatedAt, r.UpdatedBy);
 }
@@ -22,6 +26,15 @@ public sealed record ProposalDto(
     /// Empty means it still applies cleanly on top of the newer row; null means the row has not moved on (or it is a create).
     /// </summary>
     public IReadOnlyList<string>? ChangedSince { get; init; }
+
+    /// <summary>For a pending change: rows it points at that changed since it was proposed, with the values then and now.</summary>
+    public IReadOnlyList<ParentChange>? ParentChanges { get; init; }
+
+    /// <summary>For a pending delete: what would go with the row now. When it has grown, approving needs its token.</summary>
+    public CascadeDto? Cascade { get; init; }
+
+    /// <summary>For a pending delete, to people who approve: how many other pending proposals depend on the row.</summary>
+    public int? PendingProposals { get; init; }
 
     /// <summary>How many different people must approve, and who has so far.</summary>
     public int RequiredApprovals { get; init; } = 1;
@@ -103,7 +116,13 @@ public abstract record WriteOutcome
     public sealed record NotFound(string Message) : WriteOutcome;
 
     /// <summary>A dry run: what would happen (applied, pending_approval or denied), under which policy, and the row before and after. Nothing is saved.</summary>
-    public sealed record Preview(string WouldBe, string? Policy, int RequiredApprovals, string? Message, RecordDto? Current, JsonNode? After) : WriteOutcome;
+    public sealed record Preview(string WouldBe, string? Policy, int RequiredApprovals, string? Message, RecordDto? Current, JsonNode? After) : WriteOutcome
+    {
+        /// <summary>For a delete: the rows that would go or change with it, by table, and the pending proposals it would strand.</summary>
+        public IReadOnlyDictionary<string, int>? Cascade { get; init; }
+
+        public int? PendingProposals { get; init; }
+    }
 
     public string Status => this switch
     {

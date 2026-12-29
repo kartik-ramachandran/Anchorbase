@@ -211,6 +211,8 @@ public sealed class RecordService(AnchorDb db, ProjectWriter writer, KeyMeter? m
                 var decision = Governance.Decide(gov, principal, req, existing, plan.FinalData);
                 if (decision.Mode == "deny") throw new ApiError(403, "forbidden", $"Change {i + 1}: {decision.Message}");
                 planned.Add((req, table, plan, decision));
+                // Changes later in the set may point at a row this one adds, and may not at one it deletes.
+                if (req.Operation != "update") scope.WillBeLive(table.Name, plan.RecordId, live: req.Operation == "create");
             }
 
             var held = planned.Where(p => p.Decision.Mode == "propose").ToList();
@@ -232,7 +234,7 @@ public sealed class RecordService(AnchorDb db, ProjectWriter writer, KeyMeter? m
                 if (principal.IsAgent && await MeterAsync(scope, principal, gov, ct) is WriteOutcome.Forbidden stopped)
                     throw new ApiError(403, "forbidden", stopped.Message);
                 list.Add(held.Count > 0
-                    ? Propose(scope, principal, p.Req, p.Plan, setDecision, gov)
+                    ? await ProposeAsync(scope, principal, p.Table, p.Req, p.Plan, setDecision, gov, ct, order: list.Count)
                     : Apply(scope, principal.Actor, p.Table, p.Req.Operation, p.Plan, via: p.Req.Reason));
             }
 
@@ -319,10 +321,10 @@ public sealed class RecordService(AnchorDb db, ProjectWriter writer, KeyMeter? m
                     if (f.References == collection.Name && target == id) continue; // A row may point at itself.
                     // A row added or changed earlier in this same write counts, before it is saved.
                     var local = scope.Db.Records.Local.FirstOrDefault(r => r.Collection == f.References && r.Id == target);
-                    var exists = local is not null
+                    var exists = scope.PlannedLive(f.References!, target) ?? (local is not null
                         ? !local.Deleted
                         : scope.KnownLive(f.References!, target) ?? await scope.Db.Records.AsNoTracking().AnyAsync(
-                            r => r.ProjectId == scope.Project.Id && r.Collection == f.References && r.Id == target && !r.Deleted, ct);
+                            r => r.ProjectId == scope.Project.Id && r.Collection == f.References && r.Id == target && !r.Deleted, ct));
                     if (!exists) return (null, new WriteOutcome.Invalid([$"Field '{f.Name}' points at {f.References} '{target}', which does not exist."]));
                 }
             }
@@ -424,12 +426,18 @@ public sealed class RecordService(AnchorDb db, ProjectWriter writer, KeyMeter? m
 
         var gov = await scope.GovernanceAsync(ct);
         var decision = Governance.Decide(gov, principal, req, existing, plan.FinalData);
+        var stranded = req.Operation == "delete" && principal.CanApprove && (req.DryRun || decision.Mode == "apply")
+            ? (await Basis.DependentsAsync(scope, collection.Name, plan, null, ct)).Count : 0;
         if (req.DryRun)
         {
             var current = plan.Existing is { Deleted: false } row ? FieldAccess.Shape(principal, RecordDto.From(row)) : null;
             var wouldBe = decision.Mode switch { "deny" => "denied", "propose" => "pending_approval", _ => "applied" };
             return new WriteOutcome.Preview(wouldBe, decision.Policy, decision.Mode == "propose" ? decision.RequiredApprovals : 0,
-                decision.Message, current, FieldAccess.Shape(principal, req.Collection, plan.FinalData));
+                decision.Message, current, FieldAccess.Shape(principal, req.Collection, plan.FinalData))
+            {
+                Cascade = req.Operation == "delete" ? Basis.CascadeTables(plan).Where(t => principal.CanRead(t.Key)).ToDictionary() : null,
+                PendingProposals = req.Operation == "delete" && principal.CanApprove ? stranded : null,
+            };
         }
 
         if (decision.Mode == "deny")
@@ -440,11 +448,15 @@ public sealed class RecordService(AnchorDb db, ProjectWriter writer, KeyMeter? m
         if (principal.IsAgent && await MeterAsync(scope, principal, gov, ct) is { } stopped) return stopped;
         if (decision.Mode != "propose" && plan.Existing is not { Deleted: false } && quotas is not null)
             await quotas.CheckRowsAsync(scope.Db, scope.Project.Id, 1, ct);
-        return decision.Mode == "propose"
-            ? Propose(scope, principal, req, plan, decision, gov)
-            : Apply(scope, principal.Actor, collection, req.Operation, plan, via: decision.Policy is null ? req.Reason
-                : req.Reason is null ? $"Let through by the policy '{decision.Policy}'" : $"{req.Reason} (let through by the policy '{decision.Policy}')");
+        if (decision.Mode == "propose") return await ProposeAsync(scope, principal, collection, req, plan, decision, gov, ct);
+        var via = decision.Policy is null ? req.Reason
+            : req.Reason is null ? $"Let through by the policy '{decision.Policy}'" : $"{req.Reason} (let through by the policy '{decision.Policy}')";
+        if (stranded > 0) via = (via is null ? "" : via + "; ") + Stranded(stranded);
+        var applied = Apply(scope, principal.Actor, collection, req.Operation, plan, via);
+        return stranded > 0 ? applied with { Record = applied.Record with { PendingProposals = stranded } } : applied;
     }
+
+    internal static string Stranded(int n) => $"{n} pending proposal{(n == 1 ? "" : "s")} depended on it";
 
     /// <summary>An agent's daily budget, and the brake on a sudden burst: a key far over its usual rate is paused at once.</summary>
     private async Task<WriteOutcome?> MeterAsync(WriteScope scope, Principal principal, ProjectGovernance gov, CancellationToken ct)
@@ -471,8 +483,10 @@ public sealed class RecordService(AnchorDb db, ProjectWriter writer, KeyMeter? m
         return null;
     }
 
-    private static WriteOutcome.Pending Propose(WriteScope scope, Principal agent, ChangeRequest req, Plan plan, WriteDecision? decision = null, ProjectGovernance? gov = null)
+    private static async Task<WriteOutcome.Pending> ProposeAsync(WriteScope scope, Principal agent, CollectionDef table, ChangeRequest req, Plan plan,
+        WriteDecision decision, ProjectGovernance gov, CancellationToken ct, int order = 0)
     {
+        var basis = await Basis.CaptureAsync(scope, table, agent, req, plan, gov, ct);
         var proposal = new Proposal
         {
             Id = Ids.New("chg"),
@@ -487,13 +501,16 @@ public sealed class RecordService(AnchorDb db, ProjectWriter writer, KeyMeter? m
             ProposedBy = agent.KeyId,
             ProposedByName = agent.Name,
             Status = ProposalStatus.Pending,
-            CreatedAt = Clock.Now(),
-            RequiredApprovals = decision?.RequiredApprovals ?? 1,
-            Policy = decision?.Policy,
+            // A set is applied in the order it was asked for (a parent before its children), so its members' times differ.
+            CreatedAt = Clock.Now().AddMilliseconds(order),
+            RequiredApprovals = decision.RequiredApprovals,
+            Policy = decision.Policy,
             ChangeSetId = req.ChangeSetId,
+            BasisJson = basis is null ? null : Json.Write(basis),
             ExpiresAt = gov is { ProposalLifetimeHours: > 0 } ? Clock.Now().AddHours(gov.ProposalLifetimeHours) : null,
         };
         scope.Db.Proposals.Add(proposal);
+        scope.PendingOn = null;
         scope.Audit(agent.Actor, "proposal.created", req.Collection, plan.RecordId,
             after: proposal.DataJson, detail: $"{proposal.Id}: {req.Operation}" + (req.Reason is null ? "" : $" ({req.Reason})")
                 + (proposal.Policy is null ? "" : $"; held by the policy '{proposal.Policy}'") + (proposal.RequiredApprovals > 1 ? $"; needs {proposal.RequiredApprovals} approvals" : ""));
@@ -512,14 +529,20 @@ public sealed class RecordService(AnchorDb db, ProjectWriter writer, KeyMeter? m
                   ?? await db.Records.AsNoTracking().SingleOrDefaultAsync(r => r.ProjectId == projectId && r.Collection == table.Name && r.Id == id, ct);
         if (row is null || row.Deleted || baseVersion < 1 || baseVersion > row.Version) return null;
         if (baseVersion == row.Version) return [];
+        if (await DataAtAsync(db, projectId, table, id, baseVersion, ct) is not { } before) return null;
+        var now = JsonNode.Parse(row.DataJson ?? "{}") as JsonObject ?? [];
+        return fields.Where(f => !JsonNode.DeepEquals(before[f], now[f])).ToList();
+    }
+
+    /// <summary>A row's data at a version, from the audit log (the nth change recorded for it). Null when it is not there.</summary>
+    internal static async Task<JsonObject?> DataAtAsync(AnchorDb db, string projectId, CollectionDef table, string id, long version, CancellationToken ct)
+    {
+        if (version < 1) return null;
         var names = table.AllNames().ToList();
         var then = await db.AuditEntries.AsNoTracking()
             .Where(e => e.ProjectId == projectId && names.Contains(e.Collection!) && e.RecordId == id && e.Action.StartsWith("record."))
-            .OrderBy(e => e.Seq).Skip((int)baseVersion - 1).Select(e => e.AfterJson).FirstOrDefaultAsync(ct);
-        if (then is null) return null;
-        var before = JsonNode.Parse(then) as JsonObject ?? [];
-        var now = JsonNode.Parse(row.DataJson ?? "{}") as JsonObject ?? [];
-        return fields.Where(f => !JsonNode.DeepEquals(before[f], now[f])).ToList();
+            .OrderBy(e => e.Seq).Skip((int)version - 1).Select(e => e.AfterJson).FirstOrDefaultAsync(ct);
+        return then is null ? null : JsonNode.Parse(then) as JsonObject;
     }
 
     internal static Task<CollectionDef?> FindCollectionAsync(AnchorDb db, string projectId, string name, CancellationToken ct) =>

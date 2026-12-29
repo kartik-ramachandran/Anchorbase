@@ -253,6 +253,17 @@ public sealed class WriteScope(AnchorDb db, Project project, Dictionary<string, 
 
     private readonly HashSet<(string, string)> _checkedIds = new();
 
+    /// <summary>A row this write will add (or delete) before the changes after it: references to it count from then on.</summary>
+    public void WillBeLive(string table, string id, bool live) => _planned[(table, id)] = live;
+
+    /// <summary>Whether a row will be there once the changes planned so far in this write apply; null when none touches it.</summary>
+    public bool? PlannedLive(string table, string id) => _planned.TryGetValue((table, id), out var live) ? live : null;
+
+    private readonly Dictionary<(string, string), bool> _planned = new();
+
+    /// <summary>Pending proposals by the rows they depend on, read once per write (see Basis.DependentsAsync).</summary>
+    internal Dictionary<(string Table, string Id), HashSet<string>>? PendingOn { get; set; }
+
     /// <summary>Whether a reference target is a live row, if it was read ahead; null when it was not.</summary>
     public bool? KnownLive(string table, string id) =>
         _checkedIds.Contains((table, id)) ? _liveIds.TryGetValue(table, out var s) && s.Contains(id) : null;

@@ -286,14 +286,27 @@ export async function rowDrawer(collection, id) {
       }
       drawTab();
 
+      const delImpact = h('div', { class: 'warning delete-impact', role: 'status', hidden: true });
       const delWrap = h('div', { class: 'foot-left' });
       if (canDelete(collection.name)) delWrap.append(btn(gated ? 'Propose delete' : 'Delete row', {
         kind: 'danger', icon: 'trash',
-        onclick: () => confirmInline(delWrap, 'Delete for good', async () => {
+        onclick: async () => {
+          // What else it would take, and which pending changes would be stranded, before anyone confirms.
+          const look = await api('DELETE', `${base}/${enc(id)}?baseVersion=${record.version}&dryRun=true`);
+          const tables = Object.entries(look.data?.cascade || {}).map(([t, n]) => `${plural(n, 'row')} in ${t}`);
+          const waiting = look.data?.pendingProposals || 0;
+          const notes = [
+            tables.length ? `Also deletes or changes ${tables.join(', ')}.` : null,
+            waiting ? `${plural(waiting, 'pending change')} depend${waiting === 1 ? 's' : ''} on this row and will no longer apply.` : null,
+          ].filter(Boolean);
+          delImpact.textContent = notes.join(' ');
+          delImpact.hidden = !notes.length;
+          confirmInline(delWrap, 'Delete for good', async () => {
           const res = await api('DELETE', `${base}/${enc(id)}?baseVersion=${record.version}`);
           toast(res.status === 202 ? 'Delete sent for approval.' : res.ok ? 'Row deleted. Its history stays in the audit log.' : res.data?.message || 'Could not delete.');
           if (res.ok) { state.tables.selected = null; close(); show(); }
-        }),
+          });
+        },
       }));
 
       // Erasure on request: the row and the data in its history go for good; the chain still checks.
@@ -318,7 +331,7 @@ export async function rowDrawer(collection, id) {
       }
 
       body.append(tabs, form, historyList);
-      foot.append(delWrap, btn('Close', { onclick: close }), saveBtn);
+      foot.append(delImpact, delWrap, btn('Close', { onclick: close }), saveBtn);
     });
 }
 

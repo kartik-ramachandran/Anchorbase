@@ -271,7 +271,7 @@ public sealed partial class AssistantToolbox(
 
     private async Task<JsonObject> ApprovalsAsync(Principal person, string projectId, string status, CancellationToken ct)
     {
-        var list = await proposals.ListAsync(projectId, status, person.CanApprove ? null : person.KeyId, ct);
+        var list = await proposals.ListAsync(person, projectId, status, person.CanApprove ? null : person.KeyId, ct);
         return new JsonObject
         {
             ["status"] = status,

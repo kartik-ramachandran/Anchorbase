@@ -159,22 +159,70 @@ function staleWarning(p, currentRecord) {
       : `This row has changed since the agent proposed this (version ${p.baseVersion} → ${currentRecord.version}). Approving will not apply it; reject it and let the agent re-propose.`);
 }
 
+/** Rows this change points at that moved since it was proposed: what they said then, and now. */
+function parentWarnings(p) {
+  return (p.parentChanges || []).map((c) => {
+    const row = `${c.field} (${c.table} ${shortId(c.id)})`;
+    if (c.gone) return h('div', { class: 'warning' }, `The ${row} it points at has been deleted. Approving will not apply anything.`);
+    const stops = c.stops || [];
+    const what = (c.fields || []).map((f) => h('li', null, h('strong', null, f.name), ': ',
+      h('span', { class: 'old' }, fmtValue(f.before ?? null)), ' → ', h('span', { class: 'new' }, fmtValue(f.now ?? null))));
+    return h('div', { class: 'warning' },
+      `The ${row} it points at has changed since this was proposed.`,
+      what.length ? h('ul', { class: 'moved' }, what) : null,
+      c.hidden ? h('div', null, 'Something you may not see changed too.') : null,
+      stops.length ? h('div', null, `The policy “${c.policy}” does not let it apply after that (${stops.join(', ')}). Reject it and let the agent propose it again.`) : null);
+  });
+}
+
+/**
+ * What a delete takes with it. If that has grown since it was proposed, a box to tick first: `confirmed` then collects the
+ * token that stands for exactly the rows shown here.
+ */
+function cascadeNotes(p, confirmed, onChange) {
+  const out = [];
+  const c = p.cascade;
+  const tables = Object.entries(c?.tables || {}).map(([t, n]) => `${n.toLocaleString('en-NZ')} in ${t}`).join(', ');
+  if (c?.grown) {
+    out.push(h('div', { class: 'warning cascade-grown' },
+      `This would now also delete or change ${plural(c.rows, 'row')}${tables ? ` (${tables})` : ''}. When it was proposed it was ${c.whenProposed.toLocaleString('en-NZ')}.`,
+      h('label', { class: 'check' }, h('input', { type: 'checkbox', onchange: (e) => {
+        if (e.target.checked) confirmed.add(c.token); else confirmed.delete(c.token);
+        onChange();
+      } }), 'I have seen this; include them all')));
+  } else if (c?.rows > 0) {
+    out.push(h('p', { class: 'hint' }, `Also deletes or changes ${plural(c.rows, 'row')}${tables ? `: ${tables}` : ''}.`));
+  }
+  if (p.pendingProposals > 0) out.push(h('div', { class: 'warning' }, `${plural(p.pendingProposals, 'other pending change')} depend${p.pendingProposals === 1 ? 's' : ''} on this row and will no longer apply once it is deleted.`));
+  return out;
+}
+
+/** Keeps Approve off until every grown delete in the card has been confirmed. */
+function holdUntilConfirmed(card, items, confirmed) {
+  const needed = items.filter((p) => p.cascade?.grown).map((p) => p.cascade.token);
+  const button = card.querySelector('.actions .approve');
+  if (button) button.disabled = needed.some((t) => !confirmed.has(t));
+}
+
+const confirmBody = (confirmed) => (confirmed.size ? { confirmCascade: [...confirmed] } : {});
+
 /** Several changes an agent asked for together: shown as one, approved or rejected as one. */
 function changeSetCard(items, rowOf, selection, bar) {
   const first = items[0];
   const pending = items.every((p) => p.status === 'pending');
+  const confirmed = new Set();
   const card = h('article', { class: 'card proposal change-set', tabindex: '0' });
   const head = h('div', { class: 'proposal-head' },
     icon('stack', 16),
     h('span', { class: 'proposal-title' }, `Change set · ${plural(items.length, 'change')}`),
     h('span', { class: 'mono hint', title: first.changeSetId }, shortId(first.changeSetId)),
     pill(first.status));
-  if (pending) head.prepend(pickBox(card, { ids: items.map((p) => p.id), set: first.changeSetId }, selection, bar, 'Select this change set'));
+  if (pending && !items.some((p) => p.cascade?.grown)) head.prepend(pickBox(card, { ids: items.map((p) => p.id), set: first.changeSetId }, selection, bar, 'Select this change set'));
   card.append(head, metaLine(first),
     first.reason ? h('p', { class: 'reason' }, first.reason) : null,
     h('div', { class: 'set-items' }, items.map((p) => h('div', { class: 'set-item' },
       h('div', { class: 'set-item-head' }, h('strong', null, `${verbOf(p)} ${p.collection}`), ' ', h('span', { class: 'mono hint' }, shortId(p.recordId))),
-      p.status === 'pending' ? staleWarning(p, rowOf(p)) : null,
+      p.status === 'pending' ? [staleWarning(p, rowOf(p)), parentWarnings(p), cascadeNotes(p, confirmed, () => holdUntilConfirmed(card, items, confirmed))] : null,
       diffTable(p, rowOf(p))))),
     h('p', { class: 'hint' }, 'The agent asked for these together: they apply all at once, or not at all.'));
 
@@ -184,7 +232,8 @@ function changeSetCard(items, rowOf, selection, bar) {
       if (action === 'approve' && res.status === 409) return res.data?.message || 'Nothing in the set was applied: part of it can no longer apply.';
       if (action === 'reject' && res.ok) return `Rejected all ${items.length} changes.`;
       return null;
-    }, 'Approve all', 'Reject all'));
+    }, 'Approve all', 'Reject all', () => confirmBody(confirmed)));
+    holdUntilConfirmed(card, items, confirmed);
   } else {
     card.append(decidedLine(first));
   }
@@ -201,18 +250,20 @@ export function proposalCard(p, currentRecord = null, selection = new Map(), bar
 
   const editable = p.status === 'pending' && p.operation !== 'delete' && p.data && Object.keys(p.data).length > 0;
   const edits = {};
+  const confirmed = new Set();
   const card = h('article', { class: 'card proposal', tabindex: '0' });
   const head = h('div', { class: 'proposal-head' },
     h('span', { class: 'proposal-title' }, `${verbOf(p)} ${p.collection}`),
     h('span', { class: 'mono hint', title: p.recordId }, shortId(p.recordId)),
     pill(p.status));
-  if (p.status === 'pending') head.prepend(pickBox(card, { ids: [p.id] }, selection, bar, `Select the change to ${p.collection} ${p.recordId}`));
+  if (p.status === 'pending' && !p.cascade?.grown) head.prepend(pickBox(card, { ids: [p.id] }, selection, bar, `Select the change to ${p.collection} ${p.recordId}`));
   const diff = h('div', null, diffTable(p, currentRecord));
   card.append(head, metaLine(p), p.reason ? h('p', { class: 'reason' }, p.reason) : null, diff);
 
   if (p.status === 'pending') {
     const warning = staleWarning(p, currentRecord);
     if (warning) card.append(warning);
+    card.append(...parentWarnings(p), ...cascadeNotes(p, confirmed, () => holdUntilConfirmed(card, [p], confirmed)));
     if (editable) {
       // Edit before approving: the approver's figures are applied, and the log keeps what the agent asked for too.
       const editBtn = btn('Edit before approving', { small: true, icon: 'pencil-simple', onclick: () => {
@@ -225,9 +276,10 @@ export function proposalCard(p, currentRecord = null, selection = new Map(), bar
     card.append(decisionActions(`/proposals/${enc(p.id)}`, (action, res) => {
       if (action === 'approve' && res.status === 202) return `Approved: ${res.data.proposal.approvals?.length ?? 1} of ${res.data.proposal.requiredApprovals}. It needs someone else's approval too.`;
       if (action === 'approve' && res.ok && res.data.record) return `Approved. The row is now at version ${res.data.record.version}.`;
-      if (action === 'approve' && res.status === 409 && res.data?.proposal) return 'Not applied: the row changed after the agent proposed this. It is under Conflicted.';
+      if (action === 'approve' && res.status === 409 && res.data?.proposal) return `Not applied. ${res.data.proposal.decisionNote || 'The row changed after the agent proposed this.'} It is under Conflicted.`;
       return null;
-    }, 'Approve', 'Reject', () => (Object.keys(edits).length ? { data: edits } : {})));
+    }, 'Approve', 'Reject', () => ({ ...(Object.keys(edits).length ? { data: edits } : {}), ...confirmBody(confirmed) })));
+    holdUntilConfirmed(card, [p], confirmed);
   } else {
     if (p.comments?.length) card.append(commentsBlock(p, true));
     card.append(decidedLine(p));

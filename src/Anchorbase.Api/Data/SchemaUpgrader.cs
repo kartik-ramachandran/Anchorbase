@@ -93,6 +93,8 @@ public static class SchemaUpgrader
         }),
         new(12, "files keep the Cache-Control they were uploaded with (resumable uploads)", (c, pg) =>
             AddColumn(c, pg, "Files", "CacheControl", "text NULL", "TEXT NULL")),
+        new(13, "proposals remember the rows they point at and what a delete takes with it", (c, pg) =>
+            AddColumn(c, pg, "Proposals", "BasisJson", "text NULL", "TEXT NULL")),
     ];
 
     /// <summary>The global control plane (<see cref="ControlDb"/>). Its tables so far are all created from the model.</summary>

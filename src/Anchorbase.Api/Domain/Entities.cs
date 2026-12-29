@@ -192,6 +192,9 @@ public sealed class Proposal
     /// <summary>Changes asked for together share a set: approved or rejected as one.</summary>
     public string? ChangeSetId { get; set; }
 
+    /// <summary>What it rested on besides its own row (a ProposalBasis): rows it points at, and what a delete takes with it.</summary>
+    public string? BasisJson { get; set; }
+
     /// <summary>A pending proposal past this is expired and can no longer be approved.</summary>
     public DateTime? ExpiresAt { get; set; }
 

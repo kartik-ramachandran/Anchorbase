@@ -14,7 +14,9 @@ namespace Anchorbase.Api.Services;
 /// One approval policy. The first policy that matches a change decides it, before the grant's own "needs approval":
 /// auto (apply it), require (a person approves), two_people (two different people approve) or deny (refuse it).
 /// Owners and project admins are never held by policies. Example: on "customers", an update that raises credit_limit
-/// by more than 20 percent needs two people.
+/// by more than 20 percent needs two people. StopIfChanged names fields of the rows a change points at ("customer.status",
+/// or "customer.*"): if one changes while the proposal waits, it can no longer be approved. Unlike the action, that
+/// holds for every policy that matches, not just the first.
 /// </summary>
 public sealed record ApprovalPolicy(
     string Name,
@@ -23,7 +25,8 @@ public sealed record ApprovalPolicy(
     string? Who = null,
     IReadOnlyList<PolicyCondition>? When = null,
     string Action = "require",
-    string? Message = null);
+    string? Message = null,
+    IReadOnlyList<string>? StopIfChanged = null);
 
 /// <summary>
 /// A test on the change. Op: eq, neq, gt, gte, lt, lte, in, contains, changed (the change sets this field to something
@@ -89,11 +92,33 @@ public static class Governance
         return fallback;
     }
 
+    /// <summary>The parent fields that end this proposal if they change, from every policy that matches it.</summary>
+    public static List<(string Field, string Parent, string Policy)> StopFields(ProjectGovernance g, Principal who, ChangeRequest req, JsonObject? existing, JsonObject? final) =>
+        Policies(g).Where(p => p.StopIfChanged is { Count: > 0 } && Matches(p, who, req, existing, final))
+            .SelectMany(p => p.StopIfChanged!.Select(s => (s[..s.IndexOf('.')], s[(s.IndexOf('.') + 1)..], p.Name))).ToList();
+
+    /// <summary>Checks the fields policies name on referenced rows exist, so a misspelt one is refused, not silently ignored.</summary>
+    public static void CheckStops(IEnumerable<ApprovalPolicy> policies, IReadOnlyList<CollectionDef> tables)
+    {
+        var fields = tables.ToDictionary(t => t.Name, t => Json.Read<List<FieldDef>>(t.FieldsJson));
+        foreach (var p in policies)
+        foreach (var s in p.StopIfChanged ?? [])
+        {
+            var (field, parent) = (s[..s.IndexOf('.')], s[(s.IndexOf('.') + 1)..]);
+            var known = fields.Where(t => OnTable(p, t.Key)).SelectMany(t => t.Value).Where(f => f.Name == field && f.References is not null)
+                .Any(f => parent == "*" || (fields.TryGetValue(f.References!, out var target) && target.Any(x => x.Name == parent)));
+            if (!known)
+                throw new ApiError(422, "invalid", $"Policy '{p.Name}': '{s}' is not a field of a row that '{p.Table}' points at. Use a reference field, a dot, and a field of the table it references (customer.status), or customer.* for any.");
+        }
+    }
+
+    private static bool OnTable(ApprovalPolicy p, string table) =>
+        p.Table == "*" || string.Equals(p.Table, table, StringComparison.Ordinal)
+        || (p.Table.EndsWith(".*", StringComparison.Ordinal) && table.StartsWith(p.Table[..^1], StringComparison.Ordinal));
+
     private static bool Matches(ApprovalPolicy p, Principal who, ChangeRequest req, JsonObject? existing, JsonObject? final)
     {
-        if (p.Table != "*" && !string.Equals(p.Table, req.Collection, StringComparison.Ordinal)
-            && !(p.Table.EndsWith(".*", StringComparison.Ordinal) && req.Collection.StartsWith(p.Table[..^1], StringComparison.Ordinal)))
-            return false;
+        if (!OnTable(p, req.Collection)) return false;
         if (p.Operation is { } op && !op.Split(',', StringSplitOptions.TrimEntries).Contains(req.Operation)) return false;
         if (p.Who is { } w && w switch
             {
@@ -166,7 +191,10 @@ public static class Governance
                 if (!Ops.Contains(c.Op)) throw new ApiError(422, "invalid", $"Policy '{p.Name}': '{c.Op}' is not a condition. Use {string.Join(", ", Ops)}.");
             }
 
-            list.Add(p with { Name = p.Name.Trim(), Table = string.IsNullOrWhiteSpace(p.Table) ? "*" : p.Table.Trim() });
+            var stops = (p.StopIfChanged ?? []).Select(s => s.Trim()).Where(s => s.Length > 0).Distinct().ToList();
+            if (stops.FirstOrDefault(s => s.IndexOf('.') is var dot && (dot < 1 || dot == s.Length - 1)) is { } odd)
+                throw new ApiError(422, "invalid", $"Policy '{p.Name}': '{odd}' should be a reference field, a dot, and a field of the row it points at, such as customer.status.");
+            list.Add(p with { Name = p.Name.Trim(), Table = string.IsNullOrWhiteSpace(p.Table) ? "*" : p.Table.Trim(), StopIfChanged = stops.Count == 0 ? null : stops });
         }
 
         if (list.Select(p => p.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != list.Count)
@@ -197,7 +225,13 @@ public sealed class GovernanceService(AnchorDb db, ProjectWriter writer, SecretB
         {
             var g = await TrackedAsync(scope, ct);
             var before = Json.Write(Dto(g));
-            if (body.Policies is not null) g.PoliciesJson = Json.Write(Governance.Clean(body.Policies));
+            if (body.Policies is not null)
+            {
+                var policies = Governance.Clean(body.Policies);
+                if (policies.Any(x => x.StopIfChanged is not null))
+                    Governance.CheckStops(policies, await scope.Db.Collections.AsNoTracking().Where(c => c.ProjectId == projectId).ToListAsync(ct));
+                g.PoliciesJson = Json.Write(policies);
+            }
             if (body.ApprovalsByPeopleOnly is { } people) g.ApprovalsByPeopleOnly = people;
             if (body.RequireStrongAuthToApprove is { } strong) g.RequireStrongAuthToApprove = strong;
             if (body.ProposalLifetimeHours is { } life) g.ProposalLifetimeHours = Math.Clamp(life, 0, 24 * 365);

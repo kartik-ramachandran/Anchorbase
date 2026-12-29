@@ -18,7 +18,7 @@ public static class GovernanceApi
 {
     public sealed record ChangeBody(string Collection, string Operation, string? Id, JsonObject? Data, long? BaseVersion, string? Reason);
     public sealed record ChangeSetBody(string? Reason, List<ChangeBody>? Changes, bool? DryRun);
-    public sealed record ManyBody(List<string>? Ids, string? Note);
+    public sealed record ManyBody(List<string>? Ids, string? Note, List<string>? ConfirmCascade = null);
     public sealed record CommentBody(string? Text);
     public sealed record RotateBody(int? GraceMinutes);
     public sealed record PauseBody(string? Reason);
@@ -68,7 +68,7 @@ public static class GovernanceApi
 
         p.MapPost("/changesets/{setId}/approve", async (string projectId, string setId, Api.DecideBody? body, HttpContext http, ProposalService proposals, CancellationToken ct) =>
         {
-            var decisions = await proposals.ApproveSetAsync((await Access(http, projectId)).Principal, projectId, setId, body?.Note, ct);
+            var decisions = await proposals.ApproveSetAsync((await Access(http, projectId)).Principal, projectId, setId, body?.Note, ct, body?.ConfirmCascade);
             var waiting = decisions.Any(d => d.Proposal.Status == Domain.ProposalStatus.Pending);
             return Results.Json(new { changeSet = setId, status = waiting ? "pending" : "applied", proposals = decisions.Select(d => d.Proposal) }, statusCode: waiting ? 202 : 200);
         });
@@ -85,7 +85,7 @@ public static class GovernanceApi
             {
                 try
                 {
-                    var d = await proposals.ApproveAsync(a.Principal, projectId, id, body.Note, ct);
+                    var d = await proposals.ApproveAsync(a.Principal, projectId, id, body.Note, ct, confirmCascade: body.ConfirmCascade);
                     results.Add(new { id, status = d.Proposal.Status, proposal = d.Proposal });
                 }
                 catch (ApiError e)
@@ -320,7 +320,7 @@ public static class GovernanceApi
     {
         WriteOutcome.Applied a => new { status = o.Status, record = a.Record },
         WriteOutcome.Pending pending => new { status = o.Status, proposal = pending.Proposal },
-        WriteOutcome.Preview v => new { status = o.Status, wouldBe = v.WouldBe, policy = v.Policy, requiredApprovals = v.RequiredApprovals, current = v.Current, after = v.After },
+        WriteOutcome.Preview v => new { status = o.Status, wouldBe = v.WouldBe, policy = v.Policy, requiredApprovals = v.RequiredApprovals, cascade = v.Cascade, pendingProposals = v.PendingProposals, current = v.Current, after = v.After },
         _ => new { status = o.Status },
     };
 }

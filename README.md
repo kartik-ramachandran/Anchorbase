@@ -497,6 +497,7 @@ Streams are lighter than row writes. On the same laptop, a Kafka client produced
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Running from source, the tests, the demo data |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Speed, and how to reproduce it |
 | [docs/API-NOTES.md](docs/API-NOTES.md) | Where the API's answers differ in shape, for client authors |
+| [CHANGELOG.md](CHANGELOG.md) | What changed in each version |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | What's next |
 | [sdk](sdk) | Client libraries for TypeScript, Python and .NET |
 | [tools/cli](tools/cli) | The `anchorbase` command-line tool |
@@ -506,7 +507,7 @@ Streams are lighter than row writes. On the same laptop, a Kafka client produced
 
 ## Working on it
 
-It's .NET 10, with 226 integration tests that run on both PostgreSQL and SQLite (including real Kafka clients against the Kafka listener), browser tests for the studio, and tests for each SDK and the CLI. [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) covers running it from source, the tests and the demo data.
+It's .NET 10, with 231 integration tests that run on both PostgreSQL and SQLite (including real Kafka clients against the Kafka listener), browser tests for the studio, and tests for each SDK and the CLI. [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) covers running it from source, the tests and the demo data.
 
 ## License
 

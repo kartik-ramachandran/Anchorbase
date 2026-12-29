@@ -16,13 +16,18 @@ public sealed class ProposalService(AnchorDb db, ProjectWriter writer, Streams.S
 {
     public sealed record Decision(ProposalDto Proposal, WriteOutcome? Outcome);
 
-    public async Task<IReadOnlyList<ProposalDto>> ListAsync(string projectId, string? status, string? proposedBy, CancellationToken ct)
+    /// <summary>
+    /// Proposals, oldest first. Pending ones say what moved since they were proposed: fields of their own row, rows they
+    /// point at (as far as <paramref name="viewer"/> may see them), and what a delete would take with it now.
+    /// </summary>
+    public async Task<IReadOnlyList<ProposalDto>> ListAsync(Principal viewer, string projectId, string? status, string? proposedBy, CancellationToken ct)
     {
         var query = db.Proposals.AsNoTracking().Where(p => p.ProjectId == projectId);
         if (!string.IsNullOrWhiteSpace(status)) query = query.Where(p => p.Status == status);
         if (!string.IsNullOrWhiteSpace(proposedBy)) query = query.Where(p => p.ProposedBy == proposedBy);
         var list = new List<ProposalDto>();
         var tables = new Dictionary<string, CollectionDef?>();
+        WriteScope? reading = null; // Only to work out what deletes would do; nothing is written.
         foreach (var p in await query.OrderBy(p => p.CreatedAt).ToListAsync(ct))
         {
             var dto = ProposalDto.From(p);
@@ -45,6 +50,25 @@ public sealed class ProposalService(AnchorDb db, ProjectWriter writer, Streams.S
                 }
             }
 
+            if (p.Status == ProposalStatus.Pending && Basis.Of(p) is { } basis)
+            {
+                if (basis.Parents is not null)
+                    dto = dto with { ParentChanges = await Basis.VisibleAsync(db, projectId, viewer, await Basis.ParentChangesAsync(db, projectId, basis, ct), ct) };
+                if (p.Operation == "delete")
+                {
+                    reading ??= new WriteScope(db, await db.Projects.AsNoTracking().SingleAsync(x => x.Id == projectId, ct));
+                    if (await DeletePlanAsync(reading, p, ct) is { } plan)
+                    {
+                        var cascade = Basis.Cascade(basis, plan);
+                        dto = dto with
+                        {
+                            Cascade = cascade with { Tables = cascade.Tables.Where(t => viewer.CanRead(t.Key)).ToDictionary() },
+                            PendingProposals = viewer.CanApprove ? (await Basis.DependentsAsync(reading, p.Collection, plan, p.Id, ct)).Count : null,
+                        };
+                    }
+                }
+            }
+
             list.Add(dto);
         }
 
@@ -54,7 +78,49 @@ public sealed class ProposalService(AnchorDb db, ProjectWriter writer, Streams.S
         return list.Select(p => comments.Contains(p.Id) ? p with { Comments = comments[p.Id].Select(CommentDto.From).ToList() } : p).ToList();
     }
 
-    public async Task<Decision> ApproveAsync(Principal approver, string projectId, string proposalId, string? note, CancellationToken ct, JsonObject? edits = null)
+    private static async Task<RecordService.Plan?> DeletePlanAsync(WriteScope scope, Proposal p, CancellationToken ct) =>
+        await scope.TableAsync(p.Collection, ct) is { } table
+            ? (await RecordService.PlanAsync(scope, table, new ChangeRequest(p.Collection, "delete", p.RecordId, null, null, null), ct)).Plan
+            : null;
+
+    /// <summary>What a look at a proposal's basis found: words for the log, and why a policy ends it, if one does.</summary>
+    private sealed record Review(string Note = "", string? Stopped = null);
+
+    /// <summary>
+    /// Compares what the proposal rested on with how things stand now. A changed parent is noted, unless a policy says that
+    /// field ends it. A delete that would now take rows nobody was shown is refused until the approver confirms that very set.
+    /// </summary>
+    private static async Task<Review> ReviewAsync(WriteScope scope, Proposal p, JsonObject? edits, IReadOnlyList<string>? confirm, CancellationToken ct)
+    {
+        if (Basis.Of(p) is not { } basis) return new Review();
+        if (p.Operation == "delete")
+        {
+            if (await DeletePlanAsync(scope, p, ct) is not { } plan) return new Review(); // It cannot apply; applying it says why.
+            var notes = new List<string>();
+            var cascade = Basis.Cascade(basis, plan);
+            if (cascade.Grown)
+            {
+                if (confirm?.Contains(cascade.Token) != true)
+                    throw new ApiError(409, "cascade_grown", $"Deleting {p.Collection} '{p.RecordId}' would now also delete or change {cascade.Rows:N0} row{(cascade.Rows == 1 ? "" : "s")} "
+                        + $"({string.Join(", ", cascade.Tables.Select(t => $"{t.Value:N0} in {t.Key}"))}); it was {cascade.WhenProposed:N0} when it was proposed. Look at it again, then approve with confirmCascade: [\"{cascade.Token}\"].");
+                notes.Add($"confirmed that it takes {cascade.Rows:N0} other rows, {cascade.WhenProposed:N0} when proposed");
+            }
+
+            if ((await Basis.DependentsAsync(scope, p.Collection, plan, p.Id, ct)).Count is > 0 and var n) notes.Add(RecordService.Stranded(n));
+            return new Review(notes.Count == 0 ? "" : $" ({string.Join("; ", notes)})");
+        }
+
+        // A parent the approver swaps for another no longer matters; one that is gone is refused when the change is planned.
+        var changes = (await Basis.ParentChangesAsync(scope.Db, scope.Project.Id, basis, ct)).Where(c => !c.Gone && edits?.ContainsKey(c.Field) != true).ToList();
+        if (changes.Count == 0) return new Review();
+        var stopped = changes.Where(c => c.Stops.Count > 0).ToList();
+        return stopped.Count == 0
+            ? new Review($" (since it was proposed, {Basis.Describe(changes)})")
+            : new Review(Stopped: $"Since it was proposed, {string.Join("; ", stopped.Select(c => $"{c.Field} {c.Table} '{c.Id}' changed ({string.Join(", ", c.Stops)}), and the policy '{c.Policy}' stops it"))}. Nothing was applied; propose it again from how things stand now.");
+    }
+
+    public async Task<Decision> ApproveAsync(Principal approver, string projectId, string proposalId, string? note, CancellationToken ct, JsonObject? edits = null,
+        IReadOnlyList<string>? confirmCascade = null)
     {
         RequireOwner(approver);
         // A change to the tables themselves is applied by the schema code, as the person who approved it.
@@ -80,7 +146,17 @@ public sealed class ProposalService(AnchorDb db, ProjectWriter writer, Streams.S
             if (proposal.ChangeSetId is { } setId && await scope.Db.Proposals.AnyAsync(x => x.ProjectId == projectId && x.ChangeSetId == setId
                     && x.Id != proposal.Id && x.Status == ProposalStatus.Pending, ct))
                 throw new ApiError(409, "part_of_change_set", $"This change is part of change set {setId}; approve or reject the set as a whole.");
-            var (d, topic) = await ApproveInScopeAsync(scope, approver, proposal, note, edits, ct);
+            await CheckMayApproveAsync(scope, approver, proposal, ct);
+            var review = await ReviewAsync(scope, proposal, edits, confirmCascade, ct);
+            if (review.Stopped is { } why)
+            {
+                Decide(proposal, approver, why);
+                proposal.Status = ProposalStatus.Conflicted;
+                scope.Audit(approver.Actor, "proposal.conflicted", proposal.Collection, proposal.RecordId, detail: $"{proposal.Id}: {why}");
+                return new Decision(ProposalDto.From(proposal), null);
+            }
+
+            var (d, topic) = await ApproveInScopeAsync(scope, approver, proposal, note, edits, review.Note, ct);
             published = topic;
             return d;
         }, ct);
@@ -93,7 +169,8 @@ public sealed class ProposalService(AnchorDb db, ProjectWriter writer, Streams.S
     /// Approves a change set: every change in it, in the order they were asked for, in one transaction. If any one of them
     /// can no longer apply, none do (the set stays pending, so someone can reject it, or the agent can ask again).
     /// </summary>
-    public async Task<IReadOnlyList<Decision>> ApproveSetAsync(Principal approver, string projectId, string setId, string? note, CancellationToken ct)
+    public async Task<IReadOnlyList<Decision>> ApproveSetAsync(Principal approver, string projectId, string setId, string? note, CancellationToken ct,
+        IReadOnlyList<string>? confirmCascade = null)
     {
         RequireOwner(approver);
         var published = new List<string>();
@@ -103,9 +180,19 @@ public sealed class ProposalService(AnchorDb db, ProjectWriter writer, Streams.S
                 .OrderBy(p => p.CreatedAt).ThenBy(p => p.Id).ToListAsync(ct);
             if (members.Count == 0) throw new ApiError(404, "not_found", $"No pending change set '{setId}'.");
             var list = new List<Decision>();
+            // Every member is looked at before any applies: what the set itself changes is not something that moved.
+            var reviews = new Dictionary<string, Review>();
             foreach (var proposal in members)
             {
-                var (d, topic) = await ApproveInScopeAsync(scope, approver, proposal, note, null, ct);
+                await CheckMayApproveAsync(scope, approver, proposal, ct);
+                var review = reviews[proposal.Id] = await ReviewAsync(scope, proposal, null, confirmCascade, ct);
+                if (review.Stopped is { } why)
+                    throw new ApiError(409, "conflict", $"Nothing in the set was applied: {proposal.Collection}/{proposal.RecordId} can no longer apply ({why})");
+            }
+
+            foreach (var proposal in members)
+            {
+                var (d, topic) = await ApproveInScopeAsync(scope, approver, proposal, note, null, reviews[proposal.Id].Note, ct);
                 if (topic is not null) published.Add(topic);
                 if (d.Proposal.Status is ProposalStatus.Conflicted)
                     throw new ApiError(409, "conflict", $"Nothing in the set was applied: {proposal.Collection}/{proposal.RecordId} can no longer apply ({d.Proposal.DecisionNote}).");
@@ -140,11 +227,11 @@ public sealed class ProposalService(AnchorDb db, ProjectWriter writer, Streams.S
 
     /// <summary>Decides one proposal inside a write. Returns the decision, and the topic messages were published to, if any.</summary>
     private async Task<(Decision Decision, string? Topic)> ApproveInScopeAsync(
-        WriteScope scope, Principal approver, Proposal proposal, string? note, JsonObject? edits, CancellationToken ct)
+        WriteScope scope, Principal approver, Proposal proposal, string? note, JsonObject? edits, string moved, CancellationToken ct)
     {
         var others = await GateAsync(scope, approver, proposal, note, ct);
         if (others is null) return (new Decision(ProposalDto.From(proposal), null), null);
-        return await ApplyApprovedAsync(scope, approver, proposal, note, edits, others, ct);
+        return await ApplyApprovedAsync(scope, approver, proposal, note, edits, others + moved, ct);
     }
 
     /// <summary>
@@ -154,16 +241,7 @@ public sealed class ProposalService(AnchorDb db, ProjectWriter writer, Streams.S
     /// </summary>
     internal static async Task<string?> GateAsync(WriteScope scope, Principal approver, Proposal proposal, string? note, CancellationToken ct)
     {
-        // Four eyes: whoever asked for a change cannot also be the one who lets it through.
-        if (proposal.ProposedBy == approver.KeyId)
-            throw new ApiError(403, "own_proposal", "You proposed this change, so someone else must approve it.");
-        var gov = await scope.GovernanceAsync(ct);
-        if (gov.ApprovalsByPeopleOnly && !approver.IsPerson)
-            throw new ApiError(403, "people_only", "In this project only people approve changes, signed in to the studio; keys cannot.");
-        if (gov.RequireStrongAuthToApprove && approver.IsPerson && !approver.StrongAuth)
-            throw new ApiError(403, "strong_auth", "In this project approving needs two-step sign-in. Set up an authenticator under Your account, then sign in again.");
-        if (proposal.ExpiresAt is { } expires && expires < Clock.Now())
-            throw new ApiError(409, "expired", "This proposal has expired; nobody decided it in time. Ask the agent to propose it again.");
+        await CheckMayApproveAsync(scope, approver, proposal, ct);
 
         // Two people: the first approval is recorded and the change waits for the second, from someone else.
         var approvals = Json.Parse(proposal.ApprovalsJson) as JsonArray ?? [];
@@ -179,6 +257,20 @@ public sealed class ProposalService(AnchorDb db, ProjectWriter writer, Streams.S
         }
 
         return approvals.Count == 0 ? "" : $", after {string.Join(", ", approvals.Select(a => a?["name"]?.GetValue<string>()))}";
+    }
+
+    private static async Task CheckMayApproveAsync(WriteScope scope, Principal approver, Proposal proposal, CancellationToken ct)
+    {
+        // Four eyes: whoever asked for a change cannot also be the one who lets it through.
+        if (proposal.ProposedBy == approver.KeyId)
+            throw new ApiError(403, "own_proposal", "You proposed this change, so someone else must approve it.");
+        var gov = await scope.GovernanceAsync(ct);
+        if (gov.ApprovalsByPeopleOnly && !approver.IsPerson)
+            throw new ApiError(403, "people_only", "In this project only people approve changes, signed in to the studio; keys cannot.");
+        if (gov.RequireStrongAuthToApprove && approver.IsPerson && !approver.StrongAuth)
+            throw new ApiError(403, "strong_auth", "In this project approving needs two-step sign-in. Set up an authenticator under Your account, then sign in again.");
+        if (proposal.ExpiresAt is { } expires && expires < Clock.Now())
+            throw new ApiError(409, "expired", "This proposal has expired; nobody decided it in time. Ask the agent to propose it again.");
     }
 
     private async Task<(Decision Decision, string? Topic)> ApplyApprovedAsync(

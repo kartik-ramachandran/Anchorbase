@@ -17,6 +17,13 @@ A 202 always means "nothing happened yet: a person has to decide". What comes wi
 
 Read `status` first; the proposal (or proposals) are where their ids are.
 
+## Approving when something moved
+
+A pending proposal from `GET /proposals` may carry `parentChanges` (rows it points at that changed since, limited to what the caller may read), and for a delete, `cascade` (`rows`, `whenProposed`, `tables`, `grown`, `token`) and `pendingProposals`.
+
+- `parentChanges` is a warning, unless an entry has `stops`: then a policy ends the proposal, and approving answers `409` with it marked `conflicted`.
+- When `cascade.grown` is true, approving answers `409 cascade_grown` and the proposal stays pending. Show it to the person again, then approve with `{ "confirmCascade": ["<token>"] }`. The token stands for exactly those rows; if more join, it no longer works.
+
 ## Dry runs answer 200
 
 A write with `dryRun: true` answers **200** whatever it would have done, with `status` saying what that is: `applied`, `pending_approval` or `denied`, plus the row as it would be. Don't read 200 as "it was applied" on a dry run.

@@ -16,7 +16,7 @@ public static class Api
     public sealed record CreateCollectionBody(string Name, string? Description, List<FieldDef> Fields);
     public sealed record CreateRecordBody(string? Id, JsonObject? Data, string? Reason);
     public sealed record UpdateRecordBody(JsonObject? Data, long? BaseVersion, string? Reason);
-    public sealed record DecideBody(string? Note, System.Text.Json.Nodes.JsonObject? Data = null);
+    public sealed record DecideBody(string? Note, System.Text.Json.Nodes.JsonObject? Data = null, List<string>? ConfirmCascade = null);
     public sealed record PushBody(List<SyncService.PushChange> Changes);
     public sealed record IndexBody(List<string>? Fields, bool? Unique = null);
 
@@ -274,13 +274,13 @@ public static class Api
             var a = await Access.ForProjectAsync(http, db, opt.Value, projectId);
             // Whoever can approve sees them all; everyone else sees only their own.
             var mine = a.Principal.CanApprove ? null : a.Principal.KeyId;
-            return Results.Ok(await proposals.ListAsync(projectId, status, mine, ct));
+            return Results.Ok(await proposals.ListAsync(a.Principal, projectId, status, mine, ct));
         });
 
         p.MapPost("/proposals/{proposalId}/approve", async (string projectId, string proposalId, DecideBody? body, HttpContext http, AnchorDb db, IOptions<AnchorOptions> opt, ProposalService proposals, CancellationToken ct) =>
         {
             var a = await Access.ForProjectAsync(http, db, opt.Value, projectId);
-            var decision = await proposals.ApproveAsync(a.Principal, projectId, proposalId, body?.Note, ct, body?.Data);
+            var decision = await proposals.ApproveAsync(a.Principal, projectId, proposalId, body?.Note, ct, body?.Data, body?.ConfirmCascade);
             if (decision.Proposal.Status == ProposalStatus.Pending) // Approved once; it needs someone else too.
                 return Results.Json(new { status = "needs_more_approvals", proposal = decision.Proposal }, statusCode: 202);
             return decision.Outcome is WriteOutcome.Applied applied
@@ -382,7 +382,7 @@ public static class Api
         WriteOutcome.Invalid i => Results.Json(new { error = "invalid", errors = i.Errors }, statusCode: 422),
         WriteOutcome.Forbidden f => Error(403, "forbidden", f.Message),
         WriteOutcome.NotFound n => Error(404, "not_found", n.Message),
-        WriteOutcome.Preview v => Results.Json(new { status = outcome.Status, wouldBe = v.WouldBe, policy = v.Policy, requiredApprovals = v.RequiredApprovals, message = v.Message, current = v.Current, after = v.After }),
+        WriteOutcome.Preview v => Results.Json(new { status = outcome.Status, wouldBe = v.WouldBe, policy = v.Policy, requiredApprovals = v.RequiredApprovals, message = v.Message, cascade = v.Cascade, pendingProposals = v.PendingProposals, current = v.Current, after = v.After }),
         _ => Error(500, "error", "Unexpected outcome."),
     };
 }

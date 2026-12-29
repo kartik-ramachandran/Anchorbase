@@ -304,7 +304,7 @@ public static class AnchorMcp
                 "comment_on_proposal" => await services.GetRequiredService<ProposalService>().CommentAsync(principal, projectId, Str(args, "id"), Str(args, "text"), ct),
 
                 "list_my_proposals" => await services.GetRequiredService<ProposalService>()
-                    .ListAsync(projectId, OptStr(args, "status"), principal.KeyId, ct),
+                    .ListAsync(principal, projectId, OptStr(args, "status"), principal.KeyId, ct),
 
                 "list_agents" => await services.GetRequiredService<A2a.HandoffService>().ListAgentsAsync(projectId, ct),
 
@@ -410,7 +410,7 @@ public static class AnchorMcp
 
     private static object Describe(WriteOutcome outcome) => outcome switch
     {
-        WriteOutcome.Preview v => new { status = outcome.Status, wouldBe = v.WouldBe, policy = v.Policy, requiredApprovals = v.RequiredApprovals, message = v.Message, current = v.Current, after = v.After },
+        WriteOutcome.Preview v => new { status = outcome.Status, wouldBe = v.WouldBe, policy = v.Policy, requiredApprovals = v.RequiredApprovals, message = v.Message, cascade = v.Cascade, pendingProposals = v.PendingProposals, current = v.Current, after = v.After },
         WriteOutcome.Applied a => new { status = outcome.Status, record = a.Record },
         WriteOutcome.Pending p => new { status = outcome.Status, proposal = p.Proposal, note = "A person must approve this before it takes effect." },
         WriteOutcome.Conflict c => new { status = outcome.Status, message = c.Message, current = c.Current },

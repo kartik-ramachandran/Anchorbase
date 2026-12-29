@@ -108,6 +108,8 @@ function policiesCard(g, tables) {
 
     const message = h('input', { type: 'text', value: p.message || '', placeholder: 'Message for the agent when refused (optional)', 'aria-label': 'Message' });
     message.addEventListener('input', () => { p.message = message.value.trim() || null; });
+    const stops = h('input', { type: 'text', value: (p.stopIfChanged || []).join(', '), placeholder: 'customer.status, customer.credit_limit', 'aria-label': 'Stop a waiting change if these fields change' });
+    stops.addEventListener('input', () => { p.stopIfChanged = stops.value.split(',').map((x) => x.trim()).filter(Boolean); });
     const name = h('input', { type: 'text', value: p.name, 'aria-label': 'Policy name', class: 'policy-name' });
     name.addEventListener('input', () => { p.name = name.value; });
 
@@ -127,7 +129,10 @@ function policiesCard(g, tables) {
       h('div', { class: 'policy-then' },
         h('span', { class: 'hint' }, 'then'),
         picker({ options: ACTIONS, value: p.action, label: 'Then', onChange: (v) => { p.action = v; } }),
-        message));
+        message),
+      h('label', { class: 'policy-stops' },
+        h('span', { class: 'hint' }, 'While it waits, stop it if any of these change on the rows it points at (optional; applies even when an earlier policy decides)'),
+        stops));
   }
 
   render();
