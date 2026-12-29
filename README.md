@@ -10,6 +10,8 @@ It's a backend on PostgreSQL (REST, GraphQL, MCP, Agent2Agent, realtime, Kafka-s
 
 > **Early preview.** Fine to try and to build on; not yet proven in production. Read [Before you rely on it](#before-you-rely-on-it).
 
+Open source: the server is [Apache 2.0](LICENSE), and the client libraries, CLI and VS Code extension are MIT. What changed in each version is in the [changelog](CHANGELOG.md).
+
 **[The overview site](https://kartik-ramachandran.github.io/Anchorbase/)** explains why Anchorbase exists, how it works, and what it means for the people who would run it. **[The gallery](https://kartik-ramachandran.github.io/Anchorbase/gallery.html)** has every screen of the studio.
 
 ## Contents
@@ -32,8 +34,8 @@ It's a backend on PostgreSQL (REST, GraphQL, MCP, Agent2Agent, realtime, Kafka-s
 
 | | |
 |---|---|
-| **Approvals** | Per table, per key: an agent's change is applied, or held as a proposal with its reason until a person approves or rejects it. Agents can never approve, and nobody approves their own change. A proposal for a row that changed since is refused, so old proposals never overwrite newer work. |
-| **Rules for agents** | Policies decide by what a change does (`credit_limit increases_by_pct 20` needs two people; deleting a paid invoice is refused). Changes go as one change set, can be tried first (dry run) and undone afterwards. Keys can see only some fields and rows, expire, rotate, have a daily budget, and are paused automatically if they run wild; one switch stops every agent. Agents can propose new tables and fields, and their file uploads can wait for approval too. Everything an agent reads is logged. |
+| **Approvals** | Per table, per key: an agent's change is applied, or held as a proposal with its reason until a person approves or rejects it. Agents can never approve, and nobody approves their own change. If someone changed the same fields while it waited, it is refused, so old proposals never overwrite newer work. If a row it points at changed (the customer on an invoice), the approver sees what changed, and a delete that would now take more rows with it needs a fresh confirmation. |
+| **Rules for agents** | Policies decide by what a change does (`credit_limit increases_by_pct 20` needs two people; deleting a paid invoice is refused), and can stop a waiting change if a related field moves (`stopIfChanged: ["customer.status"]`). Changes go as one change set, can be tried first (dry run) and undone afterwards. Keys can see only some fields and rows, expire, rotate, have a daily budget, and are paused automatically if they run wild; one switch stops every agent. Agents can propose new tables and fields, and their file uploads can wait for approval too. Everything an agent reads is logged. |
 | **A tamper-evident audit log** | Every change, with its before, after, author and reason, in a hash chain. It is checked on a schedule, its head is signed and published outside the database, and one click checks the chain and every row against it, naming any field edited directly in the database. A person's data can be erased without breaking the chain, and the log streams to Splunk, Datadog or any SIEM. |
 | **An API agents can use** | REST (PostgREST-style filters, embedded related rows, keyset paging, idempotent retries), GraphQL (aggregates, keyset cursors, subscriptions), read-only SQL held to each key's grants, MCP for AI agents (with keys or OAuth), Agent2Agent for agent-to-agent handoffs, realtime, and sync for offline clients. SDKs for TypeScript, Python and .NET, and a CLI. |
 | **A studio** | Tables and schemas, rows, approvals (also on a phone), agent activity, rules, audit log, storage, webhooks, imports, a SQL editor, edge functions, sign-in for your app's users, teams and SSO, regions, backups and branches, a command palette (Ctrl+K) that searches everything, an assistant (Octa), and an admin dashboard (`/admin`) for whoever runs the deployment. |
