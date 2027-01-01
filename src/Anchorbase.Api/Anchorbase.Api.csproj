@@ -10,24 +10,24 @@
 
   <ItemGroup>
     <PackageReference Include="Anthropic" Version="13.25.0" />
-    <PackageReference Include="AWSSDK.S3" Version="4.1.100.2" />
+    <PackageReference Include="AWSSDK.S3" Version="4.1.100.3" />
     <PackageReference Include="Azure.Storage.Blobs" Version="12.30.2" />
     <PackageReference Include="Cronos" Version="0.13.0" />
     <PackageReference Include="DnsClient" Version="1.8.0" />
     <PackageReference Include="GraphQL" Version="8.8.5" />
     <PackageReference Include="GraphQL.SystemTextJson" Version="8.8.5" />
-    <PackageReference Include="Jint" Version="4.19.0" />
+    <PackageReference Include="Jint" Version="4.20.0" />
     <PackageReference Include="Microsoft.AspNetCore.DataProtection.EntityFrameworkCore" Version="10.0.16" />
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.16" />
     <!-- Not used directly: lifts the version SqlClient brings in past CVE-2026-128145. -->
     <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
     <PackageReference Include="Microsoft.Data.SqlClient" Version="8.0.0" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.16" />
-    <PackageReference Include="ITfoxtec.Identity.Saml2" Version="4.23.1" />
+    <PackageReference Include="ITfoxtec.Identity.Saml2" Version="4.24.0" />
     <PackageReference Include="Microsoft.IdentityModel.Protocols.OpenIdConnect" Version="8.26.0" />
     <!-- Not used directly: keeps the SAML token handler ITfoxtec brings in on the same IdentityModel version as the rest. -->
     <PackageReference Include="Microsoft.IdentityModel.Tokens.Saml" Version="8.26.0" />
-    <PackageReference Include="MySqlConnector" Version="3.1.0" />
+    <PackageReference Include="MySqlConnector" Version="3.1.1" />
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.4" />
     <PackageReference Include="ModelContextProtocol.AspNetCore" Version="2.5.0" />
     <PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" Version="1.22.0" />
